@@ -4,9 +4,9 @@
 #hud{position:fixed;top:12px;left:16px;z-index:10;max-width:min(280px,40vw);overflow-wrap:anywhere;pointer-events:none;text-shadow:0 1px 3px #000}#qr{background:#fff;padding:8px;width:160px}
 #phone{padding:20px}button{display:block;width:100%;padding:22px;margin:12px 0;font:inherit;border:0;border-radius:10px;background:#c4161c;color:#fff}[hidden]{display:none}a{color:#9cf}</style>
 <div id="hud" hidden><p id="score" style="font-size:28px">You 0, AI 0</p><p id="status">Starting…</p><div id="qr"></div><p id="addr"></p><p id="swing" style="font-size:26px"></p></div>
-<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 25</p><p id="hit">No swing yet</p>
+<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 21</p><p id="hit">No swing yet</p>
 <button id="start">Tap to play</button><button id="calibrate">Calibrate</button><button id="recentre">Recentre</button><button id="stop">Stop sensors</button>
-<p>Hold the phone like a racket handle, screen facing the laptop, then tap. Turn or tilt it a little left or right to change halves. Swing forward to hit. Height is automatic.</p></div>
+<p>Hold the bottom of the phone like a handle, top pointing up, screen facing the laptop, then tap. Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
 <script>addEventListener('error', e => { const p = document.createElement('p');
 p.style.cssText = 'position:fixed;bottom:0;left:0;right:0;background:#900;padding:10px;margin:0';
 p.textContent = 'Error: ' + (e.message || 'a file failed to load'); document.body.append(p); }, true);</script>
@@ -111,7 +111,7 @@ function game() {
   try { id = localStorage.ttId; } catch {}
   id ||= 'tt-' + (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).slice(0, 12);
   try { localStorage.ttId = id; } catch {}
-  const url = location.origin + location.pathname + '?v=25#' + id;
+  const url = location.origin + location.pathname + '?v=22#' + id;
   if (location.protocol !== 'https:') {
     $('qr').hidden = true;
     $('addr').textContent = 'Phones cannot open this copy. Open your https://…github.io address instead.';
@@ -124,9 +124,6 @@ function game() {
 
   const DEG = Math.PI / 180, screenFix = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
   const raw = new THREE.Quaternion();
-  const neutralOri = new THREE.Quaternion();
-  const relativeOri = new THREE.Quaternion();
-  let hasNeutral = false;
   const e = new THREE.Euler();
   let last = 0, push = 0, heard = -1e9, sensors = false, swingCount = 0, oldPhone = false, lastOri = [0, 90, 0];
   const face = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
@@ -144,41 +141,23 @@ function game() {
   const hinv = new THREE.Quaternion(), mine = new THREE.Quaternion(), hist = [];
   let stroke = { aim: 0, lift: 0, backhand: false, brush: 0, x: 0, side: 0, grip: 1 };
   const pose = () => {
-    // Phone tilt is used as a bounded, drift-free virtual-space position control.
-    // Relative orientation controls racket position; raw orientation still drives face angle.
-    if (hasNeutral) relativeOri.copy(neutralOri).invert().multiply(raw);
-    else relativeOri.identity();
-    const pe = new THREE.Euler().setFromQuaternion(relativeOri, 'YXZ');
-    const moveX = THREE.MathUtils.clamp(pe.z * 1.65, -0.88, 0.88);
-    const moveY = THREE.MathUtils.clamp(-pe.x * 1.25, -0.42, 0.42);
-    const moveZ = THREE.MathUtils.clamp(pe.y * 0.32, -0.12, 0.12);
     hinv.setFromAxisAngle(up, -Math.atan2(-fwd.x, -fwd.z));
     mine.copy(hinv).multiply(raw);
     nrm.set(0, 0, 1).applyQuaternion(mine);
-    if (Math.abs(nrm.z) > 0.35 && performance.now() - strokeAt > 400) backhand = nrm.z > 0;
+    if (Math.abs(nrm.z) > 0.35 && performance.now() - strokeAt > 400) backhand = nrm.z > 0; // forehand: red face toward the opponent
     const d = backhand ? -1 : 1;
-    return {
-      aim: THREE.MathUtils.clamp(nrm.x * d, -0.7, 0.7),
-      lift: THREE.MathUtils.clamp((nrm.y - (d > 0 ? rest : 0)) * d, -0.6, 0.6),
-      backhand, moveX, moveY, moveZ
-    };
+    return { aim: THREE.MathUtils.clamp(nrm.x * d, -0.7, 0.7), lift: THREE.MathUtils.clamp((nrm.y - (d > 0 ? rest : 0)) * d, -0.6, 0.6), backhand };
   };
   let swungAt = -1e9, power = 0, skipped = false;
   const onData = m => {
     if (m.type === 'orient' && Number.isFinite(m.a + m.b + m.g)) {
-      busy = !!m.s;
       raw.setFromEuler(e.set(m.b * DEG, m.a * DEG, -m.g * DEG, 'YXZ')).multiply(screenFix);
-      if (!last) { level(); neutralOri.copy(raw); hasNeutral = true; }
+      if (!last) level();
       last = performance.now(); sensors = true; lastOri = [m.a, m.b, m.g];
     }
     if (m.type === 'calibrate' || m.type === 'recentre') {
       const upright = last && Math.hypot(...off.set(0, 0, 1).applyQuaternion(raw).setY(0).toArray()) > 0.5;
-      if (upright) {
-        level(); neutralOri.copy(raw); hasNeutral = true;
-        rest = THREE.MathUtils.clamp(off.set(0, 0, 1).applyQuaternion(raw).y, -0.35, 0.35);
-        save('tt-rest', rest); push = 0; backhand = false; hist.length = 0;
-        home.set(0, 0.92, 1.5);
-      }
+      if (upright) { level(); rest = THREE.MathUtils.clamp(off.set(0, 0, 1).applyQuaternion(raw).y, -0.35, 0.35); save('tt-rest', rest); push = 0; backhand = false; hist.length = 0; }
       $('swing').textContent = upright ? 'Calibrated ✓' : 'Not calibrated: hold the phone upright, screen facing the laptop';
     }
     if (m.type === 'swing' && m.power > 0 && !(m.id <= lastId && lastId - m.id < 5000)) {
@@ -197,8 +176,7 @@ function game() {
       let path = 0, bestPath = 1;
       samples.forEach(([t, x, y, z, a, b2, g2], i) => {
         const acc = new THREE.Vector3(x, y, z).multiplyScalar(sign).applyQuaternion(turnTo(a, b2, g2)).applyQuaternion(hinv);
-        if (acc.length() < 1.15) acc.set(0, 0, 0); // suppress small sensor noise without erasing gentle strokes
-        if (acc.length() > 24) acc.setLength(24); // reject isolated sensor spikes
+        if (acc.length() < 1.5) acc.set(0, 0, 0); // sensor noise
         if (i) {
           const step = before.clone().add(acc).multiplyScalar(0.5 * Math.min(Math.max(t - samples[i - 1][0], 0), 50) / 1000);
           v.add(step); path += step.length();
@@ -206,26 +184,22 @@ function game() {
         }
         before.copy(acc);
       });
-      if (best.length() < 0.10) { // too little movement to read a direction: use the peak acceleration
+      if (best.length() < 0.05) { // too little movement to read a direction: hit straight
         best.set(+m.x || 0, +m.y || 0, +m.z || 0).multiplyScalar(sign).applyQuaternion(turnTo(...samples[0].slice(4))).applyQuaternion(hinv);
         if (best.length() < 1.5) best.set(0, 0, -1); else best.setLength(m.power / 12);
         bestPath = best.length();
       }
-      const speed = best.length(), grip = Math.min(1, speed / Math.max(bestPath, 0.12));
+      const speed = best.length(), grip = Math.min(1, speed / (bestPath || 1));
       top.copy(best).normalize();
-      const forward = THREE.MathUtils.clamp(-top.z, -1, 1);
-      const brush = THREE.MathUtils.clamp(top.y * 0.85 + face.lift * 0.15, -1, 1);
-      const sideBrush = THREE.MathUtils.clamp(top.x - face.aim * 0.35, -1, 1);
-      stroke = { ...face, face: face.aim, aim: THREE.MathUtils.clamp(face.aim + top.x * influence, -0.62, 0.62), x: top.x, brush,
-        side: sideBrush * grip, grip, speed, z: top.z, forward }; 
+      stroke = { ...face, face: face.aim, aim: THREE.MathUtils.clamp(face.aim + top.x * influence, -0.62, 0.62), x: top.x, brush: top.y,
+        side: THREE.MathUtils.clamp(top.x - face.aim, -1, 1) * grip, grip, speed, z: top.z };
       power = Math.min((m.power / 25 + speed / 2.5) / 2, 1); push = Math.max(0.4, power);
       played = true; showQR = false; if (hitter === 'ai' && !held && wait <= 0 && !over && !paused) stats.swings++;
       strokeAt = now; diag = {};
       const age = Number.isFinite(m.age) ? THREE.MathUtils.clamp(m.age, 0, 400) : 100;
       if (!realistic || valid()) swungAt = now;
       const arrow = '→↗↑↖←↙↓↘'[(Math.round(Math.atan2(top.y, top.x) / (Math.PI / 4)) + 8) % 8];
-      const spinLabel = Math.abs(brush) > 0.22 ? (brush > 0 ? 'topspin' : 'backspin') : (Math.abs(sideBrush) > 0.25 ? 'sidespin' : 'drive');
-      $('swing').textContent = `${face.backhand ? 'Backhand' : 'Forehand'} ${arrow} · ${speed.toFixed(1)} m/s · ${spinLabel}${grip < 0.5 ? ' · low confidence' : ''}`;
+      $('swing').textContent = `${face.backhand ? 'Backhand' : 'Forehand'} swing ${arrow}${grip < 0.5 ? ' (unsteady reading)' : ''}`;
       if (training) drill(); else if (realistic && !(held && valid()) && !paused && !over) { reason = judge(age); $('swing').textContent = reason; }
     }
   };
@@ -325,20 +299,15 @@ function game() {
   // Realistic mode: a return needs a deliberate stroke that meets the ball in time
   let realistic = true, influenceB = 0.5, reason = '', sim = 0, diag = {};
   try { realistic = localStorage.getItem('tt-mode') !== 'arcade'; influenceB = +(localStorage.getItem('tt-influence-bh') ?? 0.5); } catch {}
-  let half = 1, want = 1, wantAt = 0, busy = false;
-  const halfLog = [{ t: 0, half: 1 }], halfAt = t => (halfLog.findLast(h => h.t <= t) || halfLog[0]).half;
-  const glow = new THREE.Mesh(new THREE.PlaneGeometry(0.74, 1.33), new THREE.MeshBasicMaterial({ color: 0x35ffd0, transparent: true, opacity: 0.14, depthWrite: false }));
-  glow.rotation.x = -Math.PI / 2; glow.position.set(0.38, 0.763, 0.685); scene.add(glow);
-  const trace = [], WINDOW = 0.2; // contact window, seconds either side
-  const valid = () => stroke.speed >= 0.5 && -stroke.z >= 0.2 && stroke.grip >= 0.45;
+  const trace = [], WINDOW = 0.11; // contact window, seconds either side
+  const valid = () => stroke.speed >= 0.7 && -stroke.z >= 0.35 && stroke.grip >= 0.55;
   // racket face + swing path + timing decide the launch; nothing is solved to hit the table
   const launch = (q, err) => {
     const c = THREE.MathUtils.clamp, k = c(stroke.speed / 3, 0, 1);
-    // the swing alone aims: sideways path plus timing
-    const aim = c(stroke.x * (stroke.backhand ? influenceB : influence) * 1.6 + err * (stroke.backhand ? -1.5 : 1.5), -1, 1);
-    const vz = (4.6 + 2.8 * k) * (0.7 + 0.3 * q), flight = 2.2 / vz * 1.15;
-    b.v.set((aim * 0.65 - b.p.x) / flight, (2.4 - 0.4 * k + c(stroke.brush, -0.4, 0.4) * 0.7) * (0.85 + 0.15 * q), -vz);
-    b.spin = c(2 + stroke.brush * 8, -6, 9); b.side = c(stroke.side * 1.5, -1.5, 1.5); bounces = 0;
+    const yaw = c(stroke.face + stroke.x * (stroke.backhand ? influenceB : influence) + err * (stroke.backhand ? -1.5 : 1.5), -1, 1);
+    const vz = (4.6 + 2.8 * k) * (0.6 + 0.4 * q);
+    b.v.set(yaw * vz * 0.5, (2.4 - 0.4 * k + stroke.lift * 2.5 + stroke.brush * 0.7) * (0.75 + 0.25 * q), -vz);
+    b.spin = c(2 + stroke.brush * 8 - stroke.lift * 4, -6, 9); b.side = c(stroke.side * 1.5, -1.5, 1.5); bounces = 0;
   };
   const landing = () => {
     const c = { p: b.p.clone(), v: b.v.clone(), spin: b.spin, side: b.side };
@@ -357,12 +326,10 @@ function game() {
     if (err < -WINDOW || !state.bounces) return 'Swung too early';
     if (err > WINDOW) return 'Swung too late';
     if ((state.p.x > 0.12 && stroke.backhand) || (state.p.x < -0.12 && !stroke.backhand)) return `Wrong side: use your ${stroke.backhand ? 'forehand' : 'backhand'}`;
-    const mine = halfAt(performance.now() - age - 200);
-    if (state.p.x * mine < -0.06) return `Missed: ball was on your ${mine > 0 ? 'left' : 'right'}`;
     const q = 1 - 0.6 * (err / WINDOW) ** 2 - 0.8 * (1 - stroke.grip);
     diag.quality = Math.round(q * 100);
-    if (q < 0.15) return 'Clipped the edge: missed';
-    b.p.copy(state.p); b.p.y = Math.max(b.p.y, 0.8);
+    if (q < 0.25) return 'Clipped the edge: missed';
+    b.p.copy(state.p); b.p.y = Math.max(b.p.y, 0.8); // rewind to the moment of contact (network delay)
     launch(q, err);
     hitter = 'you'; skipped = false; trace.length = 0; stats.hits++; rallyShots++;
     const to = landing();
@@ -417,7 +384,7 @@ function game() {
   setInterval(() => {
     if (info.hidden) return;
     const f = v => (v ?? 0).toFixed(2);
-    info.textContent = `orientation ${lastOri.map(v => Math.round(v)).join(' ')}\nracket ${f(player.position.x)}, ${f(player.position.y)}, ${f(player.position.z)}\n${stroke.backhand ? 'backhand' : 'forehand'}  face ${f(stroke.face)}  lift ${f(stroke.lift)}\ncontact offset ${diag.offset || '-'}\nspeed ${f(stroke.speed)} m/s  straight ${f(stroke.grip)}  forward ${f(-stroke.z)}\ntiming ${diag.err ?? '-'} ms  quality ${diag.quality ?? '-'}%\nspin ${f(b.spin)}  side ${f(b.side)}\npath ${f(stroke.x)}, ${f(stroke.brush)}, ${f(stroke.z)}\n${reason}`;
+    info.textContent = `orientation ${lastOri.map(v => Math.round(v)).join(' ')}\n${stroke.backhand ? 'backhand' : 'forehand'}  face ${f(stroke.face)}  lift ${f(stroke.lift)}\nspeed ${f(stroke.speed)} m/s  straight ${f(stroke.grip)}  forward ${f(-stroke.z)}\ntiming ${diag.err ?? '-'} ms  quality ${diag.quality ?? '-'}%\nspin ${f(b.spin)}  side ${f(b.side)}\n${reason}`;
   }, 150);
   const bar = document.createElement('div');
   bar.style.cssText = 'position:fixed;right:12px;top:60px;z-index:35;display:none;flex-direction:column;align-items:stretch;gap:8px;width:220px;max-height:calc(100% - 90px);overflow:auto;background:#0d1b33f2;padding:12px;border-radius:14px';
@@ -531,7 +498,7 @@ function game() {
     if (over) return;
     if (wait > 0) { wait -= h; if (wait <= 0) serve(); return; }
     if (held) {
-      b.p.set(player.position.x, player.position.y, 1.45); b.v.set(0, 0, 0);
+      b.p.set(player.position.x, 1.0, 1.45); b.v.set(0, 0, 0);
       if (performance.now() - swungAt < 400) {
         held = false; serving = true; swungAt = -1e9;
         shoot(b.p.x * 0.6, 0.75, 0.3, 0); click(900);
@@ -641,17 +608,6 @@ function game() {
     const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.05, 0.35), new THREE.MeshBasicMaterial({ color: 0xfff4dd }));
     lamp.position.set(x, 3.3, z - 1.5); scene.add(lamp);
   }
-  const fans = 144, bodies = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.13, 0.22, 4, 8), new THREE.MeshStandardMaterial(), fans);
-  const faces = new THREE.InstancedMesh(new THREE.SphereGeometry(0.085, 10, 8), new THREE.MeshStandardMaterial(), fans);
-  for (let i = 0; i < fans; i++) {
-    const d = i < 72 ? -1 : 1, r = Math.floor(i % 72 / 18), y = 0.55 + r * 0.38;
-    dummy.position.set(d * (2.6 + r * 0.5), y, -3.8 + (i % 18) * 0.3 + rnd(0.05)); dummy.updateMatrix();
-    bodies.setMatrixAt(i, dummy.matrix); bodies.setColorAt(i, tint.setHSL(Math.random(), 0.5, 0.35));
-    dummy.position.y = y + 0.3; dummy.updateMatrix();
-    faces.setMatrixAt(i, dummy.matrix); faces.setColorAt(i, tint.setHex(skin[i % 4]));
-  }
-  scene.add(bodies, faces);
-  for (const d of [-1, 1]) for (let r = 0; r < 4; r++) box(scene, 0.5, 0.12 + r * 0.38, 5.6, 0x1a2231, d * (2.6 + r * 0.5), (0.12 + r * 0.38) / 2, -1.25);
   let shown = '';
   const boardTex = paint(512, 128, () => {});
   const board = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 0.55), new THREE.MeshBasicMaterial({ map: boardTex }));
@@ -669,32 +625,19 @@ function game() {
   renderer.setAnimationLoop(() => {
     const dt = Math.min(clock.getDelta(), 0.25), k = 1 - Math.exp(-dt * 30);
     const ph = pose(), now = performance.now();
-    hist.push({ ...ph, x: player.position.x, y: player.position.y, z: player.position.z, t: now }); while (hist[0].t < now - 300) hist.shift();
+    hist.push({ ...ph, t: now }); while (hist[0].t < now - 300) hist.shift();
     face.set(ph.aim, ph.lift, -1);
     const live = now - heard < 5000 && sensors; // don't play without a phone
-    // The phone continuously controls the virtual racket. It never auto-chases the ball.
-    const clamp = THREE.MathUtils.clamp;
-    // turning or tilting the phone only picks the half; height follows the ball by itself
-    const lean = ph.aim + (backhand ? -1 : 1) * ph.moveX / 1.65;
-    const next = lean > 0.17 ? 1 : lean < -0.17 ? -1 : want;
-    if (next !== want) { want = next; wantAt = now; }
-    if (want !== half && !busy && now - wantAt > 120 && now - strokeAt > 500) {
-      half = want; halfLog.push({ t: now, half }); if (halfLog.length > 30) halfLog.shift();
-    }
-    glow.visible = live; glow.position.x = half * 0.38;
-    const coming = hitter === 'ai' && wait <= 0 && !held;
-    const targetX = half * 0.38;
-    const targetY = coming ? clamp(arrive().y - 0.079, 0.8, 1.2) : 0.92;
-    const targetZ = 1.5 - Math.sin(Math.PI * clamp((now - strokeAt) / 300, 0, 1)) * 0.22;
-    const kp = 1 - Math.exp(-dt * 22);
-    player.position.x += (targetX - player.position.x) * kp;
-    player.position.y += (targetY - player.position.y) * kp;
-    player.position.z += (targetZ - player.position.z) * kp;
-    const t = clamp((now - strokeAt) / 300, 0, 1), arc = Math.sin(Math.PI * t), side = backhand ? 1 : -1;
-    turn.set((backhand ? 1 : -1) * ph.lift * 0.4 + arc * stroke.brush * 0.16,
-      (backhand ? 0 : Math.PI) - ph.aim * 0.6 + side * arc * 0.22,
-      (backhand ? 0.65 : -0.65) + arc * stroke.x * 0.18, 'ZYX');
-    player.quaternion.slerp(twist.setFromEuler(turn), 1 - Math.exp(-dt * 18));
+    // racket: follows the incoming ball all the time, the swing is a smooth arc on top
+    const coming = hitter === 'ai' && wait <= 0 && !held, reach = backhand ? -0.07 : 0.07, clamp = THREE.MathUtils.clamp;
+    let tx = reach * 2, ty = 0.92;
+    if (coming) { const at = arrive(); tx = clamp(at.x + reach, -0.85, 0.85); ty = clamp(at.y - 0.079, 0.8, 1.2); }
+    const kp = 1 - Math.exp(-dt * 10);
+    home.x += (tx - home.x) * kp; home.y += (ty - home.y) * kp;
+    const t = clamp((now - strokeAt) / 380, 0, 1), arc = Math.sin(Math.PI * t), side = backhand ? 1 : -1;
+    player.position.set(home.x + arc * (stroke.x || side) * 0.18, home.y + arc * stroke.brush * 0.18, 1.5 - arc * (0.22 + power * 0.18));
+    turn.set((backhand ? 1 : -1) * ph.lift * 0.4, (backhand ? 0 : Math.PI) - ph.aim * 0.6 + side * arc * 0.35, (backhand ? 0.65 : -0.65), 'ZYX');
+    player.quaternion.slerp(twist.setFromEuler(turn), 1 - Math.exp(-dt * 16));
     const w = contact ? 1 - (now - contact.t) / 250 : 0;
     if (w > 0) player.position.lerp(off.set(0, 0.079, 0).applyQuaternion(player.quaternion).negate().add(contact.p), Math.min(1, w * 1.5));
     if (!Number.isFinite(player.position.x + player.position.y + player.position.z)) { home.set(0.14, 0.92, 1.5); player.position.copy(home); }
@@ -778,12 +721,12 @@ function controller(id) {
   const onOrient = e => {
     if (e.alpha === null) return;
     ori = [e.alpha, e.beta, e.gamma];
-    if (Date.now() - sent < 25) return;
+    if (Date.now() - sent < 30) return;
     sent = Date.now();
     $('perm').textContent = 'Sensors on';
-    send({ type: 'orient', s: Date.now() - hard < 350, a: e.alpha, b: e.beta, g: e.gamma });
+    send({ type: 'orient', a: e.alpha, b: e.beta, g: e.gamma });
   };
-  let hard = 0, peak = null, playing = false, down = null, ori = null;
+  let peak = null, playing = false, down = null, ori = null;
   const buf = [];
   let lock = null, pending = 0, calibrating = 0, noSensor = 0;
   const stayAwake = async () => {
@@ -813,21 +756,19 @@ function controller(id) {
     }
     const power = Math.hypot(a.x, a.y, a.z);
     buf.push([now, a.x || 0, a.y || 0, a.z || 0, ...(ori || [0, 90, 0]).map(v => v || 0)]); while (buf[0][0] < now - 400) buf.shift();
-    if (power > 5) hard = now;
-    if (!peak && power > 5.5 && now - lastSwing > 380) {
+    if (!peak && power > 7 && now - lastSwing > 450) {
       peak = { start: now, at: now, from: now - 150, power, x: a.x, y: a.y, z: a.z, g: down && { ...down } };
       pending = setTimeout(finish, 260); // in case the sensor goes quiet
     }
     if (!peak) return;
     if (power > peak.power) { peak.power = power; peak.at = now; }
-    if (now - peak.start >= 260 || (now - peak.start >= 55 && power < peak.power * 0.68)) { clearTimeout(pending); finish(); }
+    if (now - peak.start >= 220 || (now - peak.start >= 60 && power < peak.power * 0.6)) { clearTimeout(pending); finish(); }
   };
   $('start').onclick = async () => {
     try {
       for (const E of [window.DeviceOrientationEvent, window.DeviceMotionEvent])
         if (E?.requestPermission && await E.requestPermission() !== 'granted') throw 0;
       pinger ||= setInterval(ping, 1500);
-      removeEventListener('deviceorientation', onOrient); removeEventListener('devicemotion', onMotion);
       addEventListener('deviceorientation', onOrient); addEventListener('devicemotion', onMotion);
       $('perm').textContent = 'Waiting for sensor data…';
       clearTimeout(calibrating); calibrating = setTimeout(() => send({ type: 'calibrate' }), 700);
