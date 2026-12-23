@@ -111,7 +111,7 @@ function game() {
   try { id = localStorage.ttId; } catch {}
   id ||= 'tt-' + (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).slice(0, 12);
   try { localStorage.ttId = id; } catch {}
-  const url = location.origin + location.pathname + '?v=21#' + id;
+  const url = location.origin + location.pathname + '?v=22#' + id;
   if (location.protocol !== 'https:') {
     $('qr').hidden = true;
     $('addr').textContent = 'Phones cannot open this copy. Open your https://…github.io address instead.';
@@ -192,13 +192,15 @@ function game() {
       const speed = best.length(), grip = Math.min(1, speed / (bestPath || 1));
       top.copy(best).normalize();
       stroke = { ...face, face: face.aim, aim: THREE.MathUtils.clamp(face.aim + top.x * influence, -0.62, 0.62), x: top.x, brush: top.y,
-        side: THREE.MathUtils.clamp(top.x - face.aim, -1, 1) * grip, grip, speed };
+        side: THREE.MathUtils.clamp(top.x - face.aim, -1, 1) * grip, grip, speed, z: top.z };
       power = Math.min((m.power / 25 + speed / 2.5) / 2, 1); push = Math.max(0.4, power);
       played = true; showQR = false; if (hitter === 'ai' && !held && wait <= 0 && !over && !paused) stats.swings++;
-      swungAt = strokeAt = now;
+      strokeAt = now; diag = {};
+      const age = Number.isFinite(m.age) ? THREE.MathUtils.clamp(m.age, 0, 400) : 100;
+      if (!realistic || valid()) swungAt = now;
       const arrow = '→↗↑↖←↙↓↘'[(Math.round(Math.atan2(top.y, top.x) / (Math.PI / 4)) + 8) % 8];
       $('swing').textContent = `${face.backhand ? 'Backhand' : 'Forehand'} swing ${arrow}${grip < 0.5 ? ' (unsteady reading)' : ''}`;
-      if (training) drill();
+      if (training) drill(); else if (realistic && !(held && valid()) && !paused && !over) { reason = judge(age); $('swing').textContent = reason; }
     }
   };
   let lastOrient = 0;
@@ -294,6 +296,47 @@ function game() {
     }
   };
   let contact = null, flashAt = -1e9, paused = false;
+  // Realistic mode: a return needs a deliberate stroke that meets the ball in time
+  let realistic = true, influenceB = 0.5, reason = '', sim = 0, diag = {};
+  try { realistic = localStorage.getItem('tt-mode') !== 'arcade'; influenceB = +(localStorage.getItem('tt-influence-bh') ?? 0.5); } catch {}
+  const trace = [], WINDOW = 0.11; // contact window, seconds either side
+  const valid = () => stroke.speed >= 0.7 && -stroke.z >= 0.35 && stroke.grip >= 0.55;
+  // racket face + swing path + timing decide the launch; nothing is solved to hit the table
+  const launch = (q, err) => {
+    const c = THREE.MathUtils.clamp, k = c(stroke.speed / 3, 0, 1);
+    const yaw = c(stroke.face + stroke.x * (stroke.backhand ? influenceB : influence) + err * (stroke.backhand ? -1.5 : 1.5), -1, 1);
+    const vz = (4.6 + 2.8 * k) * (0.6 + 0.4 * q);
+    b.v.set(yaw * vz * 0.5, (2.4 - 0.4 * k + stroke.lift * 2.5 + stroke.brush * 0.7) * (0.75 + 0.25 * q), -vz);
+    b.spin = c(2 + stroke.brush * 8 - stroke.lift * 4, -6, 9); b.side = c(stroke.side * 1.5, -1.5, 1.5); bounces = 0;
+  };
+  const landing = () => {
+    const c = { p: b.p.clone(), v: b.v.clone(), spin: b.spin, side: b.side };
+    for (let i = 0; i < 960 && c.p.y > 0.3; i++) if (step(c, STEP)) break;
+    return c.p;
+  };
+  // age = ms since the phone's acceleration peak; the racket arrives about 60 ms after it
+  const judge = age => {
+    if (!valid()) return 'Not a stroke: swing forward, in one clean direction';
+    if (hitter !== 'ai' || wait > 0 || held) return 'No ball to hit';
+    const at = sim - (age - 60) / 1000 * gameSpeed;
+    const state = trace.findLast(t => t.t <= at);
+    if (!state || state.v.z <= 0) return 'Swung too early';
+    const err = (state.p.z - 1.45) / state.v.z + at - state.t; // negative = early
+    diag.err = Math.round(err * 1000);
+    if (err < -WINDOW || !state.bounces) return 'Swung too early';
+    if (err > WINDOW) return 'Swung too late';
+    if ((state.p.x > 0.12 && stroke.backhand) || (state.p.x < -0.12 && !stroke.backhand)) return `Wrong side: use your ${stroke.backhand ? 'forehand' : 'backhand'}`;
+    const q = 1 - 0.6 * (err / WINDOW) ** 2 - 0.8 * (1 - stroke.grip);
+    diag.quality = Math.round(q * 100);
+    if (q < 0.25) return 'Clipped the edge: missed';
+    b.p.copy(state.p); b.p.y = Math.max(b.p.y, 0.8); // rewind to the moment of contact (network delay)
+    launch(q, err);
+    hitter = 'you'; skipped = false; trace.length = 0; stats.hits++; rallyShots++;
+    const to = landing();
+    contact = { p: b.p.clone(), t: performance.now(), tx: to.x, tz: to.z }; impact();
+    stats.fastest = Math.max(stats.fastest, b.v.length()); click(800, 0.5);
+    return `${describe(to.x)}, contact ${diag.quality}%`;
+  };
   const off = new THREE.Vector3();
   const ring = (r0, r1, color) => {
     const m = new THREE.Mesh(new THREE.RingGeometry(r0, r1, 32), new THREE.MeshBasicMaterial({ color, transparent: true, side: THREE.DoubleSide }));
@@ -333,6 +376,16 @@ function game() {
   button('Restart', 138, () => restart());
   button('Training', 180, () => { const was = training; restart(); if (!was) { training = { n: 0, ok: 0 }; wait = 0; hitter = 'you'; coach.hidden = false; ask(''); } });
   button('', 0, el => { gameSpeed = gameSpeed === 1 ? 0.65 : 1; save('tt-speed', gameSpeed); el.textContent = gameSpeed === 1 ? 'Speed: real' : 'Speed: relaxed'; }).textContent = gameSpeed === 1 ? 'Speed: real' : 'Speed: relaxed';
+  button('', 0, el => { realistic = !realistic; save('tt-mode', realistic ? 'real' : 'arcade'); el.textContent = realistic ? 'Mode: realistic' : 'Mode: arcade'; restart(); }).textContent = realistic ? 'Mode: realistic' : 'Mode: arcade';
+  const info = document.createElement('pre');
+  info.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:26;margin:0;padding:10px;background:#0d1b33e6;color:#fff;border-radius:8px;font:12px monospace;pointer-events:none';
+  info.hidden = true; document.body.append(info);
+  button('Diagnostics', 0, () => { info.hidden = !info.hidden; });
+  setInterval(() => {
+    if (info.hidden) return;
+    const f = v => (v ?? 0).toFixed(2);
+    info.textContent = `orientation ${lastOri.map(v => Math.round(v)).join(' ')}\n${stroke.backhand ? 'backhand' : 'forehand'}  face ${f(stroke.face)}  lift ${f(stroke.lift)}\nspeed ${f(stroke.speed)} m/s  straight ${f(stroke.grip)}  forward ${f(-stroke.z)}\ntiming ${diag.err ?? '-'} ms  quality ${diag.quality ?? '-'}%\nspin ${f(b.spin)}  side ${f(b.side)}\n${reason}`;
+  }, 150);
   const bar = document.createElement('div');
   bar.style.cssText = 'position:fixed;right:12px;top:60px;z-index:35;display:none;flex-direction:column;align-items:stretch;gap:8px;width:220px;max-height:calc(100% - 90px);overflow:auto;background:#0d1b33f2;padding:12px;border-radius:14px';
   for (const el of [...document.body.children].filter(x => x.tagName === 'BUTTON')) {
@@ -341,10 +394,14 @@ function game() {
   }
   const slide = document.createElement('label');
   slide.style.cssText = 'font:14px system-ui;display:flex;gap:6px;align-items:center;padding:0 6px';
-  slide.innerHTML = 'Swing aim <input type="range" min="0" max="1" step="0.1">';
+  slide.innerHTML = 'Forehand aim <input type="range" min="0" max="1" step="0.1">';
   slide.firstElementChild.value = influence;
   slide.firstElementChild.oninput = e => { influence = +e.target.value; save('tt-influence', influence); e.target.blur(); };
-  bar.append(slide); document.body.append(bar);
+  bar.append(slide);
+  const slideB = slide.cloneNode(true);
+  slideB.firstChild.textContent = 'Backhand aim '; slideB.firstElementChild.value = influenceB;
+  slideB.firstElementChild.oninput = e => { influenceB = +e.target.value; save('tt-influence-bh', influenceB); e.target.blur(); };
+  bar.append(slideB); document.body.append(bar);
   // one Pause button: opens the menu and stops the game, press again to resume
   document.body.append(pauseButton);
   pauseButton.style.cssText += ';position:fixed;right:12px;top:12px;z-index:36';
@@ -365,7 +422,7 @@ function game() {
     document.body.animate([{ boxShadow: `inset 0 0 120px ${tint}` }, { boxShadow: 'inset 0 0 0 transparent' }], 700);
     veil.style.borderColor = tint; veil.animate([{ opacity: 1 }, { opacity: 0 }], 700);
     $('score').animate([{ transform: 'scale(1.35)', color: tint }, { transform: 'scale(1)' }], 600);
-    if (!mine && hitter === 'ai') say(performance.now() - swungAt < 2500 ? 'Swung too early' : 'No swing received');
+    if (!mine && hitter === 'ai') say(realistic ? reason || 'No swing received' : performance.now() - swungAt < 2500 ? 'Swung too early' : 'No swing received');
     noise(1500, mine ? 0.5 : 0.25, 1.4, 0.6);
     over = Math.max(you, ai) >= 11 && Math.abs(you - ai) >= 2;
     $('score').textContent = `You ${you}, AI ${ai}` + (over ? (you > ai ? '. You win!' : '. AI wins') : Math.max(you, ai) >= 10 && you !== ai ? (you > ai ? '. Game point to you' : '. Game point to AI') : '');
@@ -408,16 +465,20 @@ function game() {
   const ask = result => { coach.innerHTML = `<b>Swing: ${DRILLS[training.n % DRILLS.length][0].toUpperCase()}</b><br>Accuracy ${training.n ? Math.round(100 * training.ok / training.n) : 0}% (${training.ok}/${training.n})${result}`; };
   const drill = () => {
     if (paused || training.flying) return;
-    b.p.set(0, 1, 1.45);
-    const q = shot(), [name, test] = DRILLS[training.n % DRILLS.length], good = test(q);
-    contact = { p: b.p.clone(), t: performance.now(), tx: q.tx, tz: q.tz }; impact();
-    shoot(q.tx, q.tz, q.T, q.spin, q.side); training.flying = true; training.n++; training.ok += good;
+    b.p.set(0, 0.92, 1.45);
+    const [name, test] = DRILLS[training.n % DRILLS.length];
+    if (realistic && !valid()) return ask('<hr>Rejected: not a deliberate stroke');
+    let q = shot();
+    if (realistic) { launch(stroke.grip, 0); const to = landing(); q = { tx: to.x, tz: to.z, spin: b.spin, side: b.side }; }
+    const good = test(q), aimX = name === 'left' ? -0.45 : name === 'right' ? 0.45 : 0, aimZ = name === 'deep' ? -1.15 : name === 'short' ? -0.45 : -0.8;
+    contact = { p: b.p.clone(), t: performance.now(), tx: realistic ? aimX : q.tx, tz: realistic ? aimZ : q.tz }; impact();
+    if (!realistic) shoot(q.tx, q.tz, q.T, q.spin, q.side); training.flying = true; training.n++; training.ok += good;
     training.report = landed => ask(`<hr>Asked ${name}: ${good ? '✓' : '✗'}<br>${describe(q.tx)}<br>Power ${Math.round(power * 100)}%, spin ${q.spin.toFixed(1)}, side ${q.side.toFixed(1)}<br>Target: ${where(q.tx)}<br>Landed: ${landed}`);
     training.report('in flight…');
   };
   const serve = () => {
     if (over) return;
-    rally = 0; skipped = false;
+    rally = 0; skipped = false; reason = ''; trace.length = 0;
     const total = you + ai, turn = total >= 20 ? total : Math.floor(total / 2);
     if (turn % 2 === 0) { held = true; hitter = 'you'; bounces = 0; say('your serve, swing to serve'); return; }
     b.p.set(rnd(0.4), 1.0, -1.45); hitter = 'ai'; serving = true;
@@ -444,6 +505,11 @@ function game() {
       }
       return;
     }
+    sim += h;
+    if (hitter === 'ai') {
+      trace.push({ t: sim, p: b.p.clone(), v: b.v.clone(), bounces });
+      if (trace.length > 360) trace.shift();
+    } else trace.length = 0;
     const z0 = b.p.z, y0 = b.p.y;
     if (step(b, h)) {
       click(1400, 0.2); impact();
@@ -459,7 +525,7 @@ function game() {
       b.p.z = z0; b.v.z *= -0.15; b.v.x *= 0.3; click(250);
     }
     const clamp = THREE.MathUtils.clamp;
-    if (hitter === 'ai' && bounces === 1 && b.v.z > 0 && b.p.z > 1.34 && b.p.z < 2.8 && performance.now() - swungAt < 800) {
+    if (!realistic && hitter === 'ai' && bounces === 1 && b.v.z > 0 && b.p.z > 1.34 && b.p.z < 2.8 && performance.now() - swungAt < 800) {
       hitter = 'you'; swungAt = -1e9; skipped = false;
       if (performance.now() - strokeAt > 300) strokeAt = performance.now();
       b.p.y = Math.max(b.p.y, 0.85);
@@ -577,7 +643,7 @@ function game() {
     if (!Number.isFinite(player.position.x + player.position.y + player.position.z)) { home.set(0.14, 0.92, 1.5); player.position.copy(home); }
     // aim ring: where your shot will go
     const sent = contact && now - contact.t < 700;
-    aimRing.visible = live && (sent || held || training || (hitter === 'ai' && wait <= 0));
+    aimRing.visible = live && (!realistic || sent || training) && (sent || held || training || (hitter === 'ai' && wait <= 0));
     aimRing.material.color.set(sent ? 0xffd23f : 0x35ffd0);
     if (sent) aimRing.position.set(contact.tx, 0.767, contact.tz);
     else aimRing.position.set(clamp(ph.aim, -0.62, 0.62), 0.767, held ? -0.8 : clamp(-0.95 - ph.lift * 0.4, -1.2, -0.8));
@@ -627,11 +693,11 @@ function game() {
 
 function controller(id) {
   $('phone').hidden = false;
-  let lastSwing = 0, heard = 0, sent = 0, kicked = 0;
+  let lastSwing = 0, heard = 0, sent = 0, kicked = 0, rtt = 80;
   const net = relay(`ttg/${id}/down`, `ttg/${id}/up`, m => {
     const ms = performance.now() - m.t;
     if (m.type !== 'ping' || !(ms >= 0 && ms < 10000)) return;
-    heard = Date.now();
+    heard = Date.now(); rtt = ms;
     $('conn').textContent = `Linked to laptop, ${Math.round(ms)} ms`;
   }, () => {
     if (!net.connected) $('conn').textContent = 'Cannot reach the relays, retrying. Try another network.';
@@ -676,27 +742,27 @@ function controller(id) {
   const finish = () => {
     if (!peak) return;
     const samples = buf.filter(q => q[0] >= peak.from).map(q => [q[0] - peak.from, ...q.slice(1)]).slice(-30);
-    const swing = { type: 'swing', power: peak.power, x: peak.x, y: peak.y, z: peak.z, samples, id: Date.now(), gx: peak.g?.x, gy: peak.g?.y, gz: peak.g?.z };
+    const swing = { type: 'swing', power: peak.power, x: peak.x, y: peak.y, z: peak.z, samples, id: Date.now(), age: Date.now() - peak.at + rtt / 2, gx: peak.g?.x, gy: peak.g?.y, gz: peak.g?.z };
     send(swing); setTimeout(() => send(swing), 150); // sent twice: the laptop ignores the repeat
     navigator.vibrate?.(20); $('hit').textContent = `Swing sent: ${Math.round(peak.power)}`; peak = null; lastSwing = Date.now();
   };
   const onMotion = e => {
     let a = e.acceleration;
-    const r = e.rotationRate, now = Date.now(), t = e.accelerationIncludingGravity;
+    const now = Date.now(), t = e.accelerationIncludingGravity;
     if (t && t.x !== null) { down ||= { x: t.x, y: t.y, z: t.z }; for (const k of ['x', 'y', 'z']) down[k] += (t[k] - down[k]) * 0.08; }
     if (!a || a.x === null) { // no linear acceleration: remove gravity ourselves
       if (!t || t.x === null) return;
       a = { x: t.x - down.x, y: t.y - down.y, z: t.z - down.z };
     }
-    const power = Math.hypot(a.x, a.y, a.z), wrist = r ? Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0) : 0;
+    const power = Math.hypot(a.x, a.y, a.z);
     buf.push([now, a.x || 0, a.y || 0, a.z || 0, ...(ori || [0, 90, 0]).map(v => v || 0)]); while (buf[0][0] < now - 400) buf.shift();
-    if (!peak && (power > 4 || (wrist > 180 && power > 2)) && now - lastSwing > 300) {
-      peak = { start: now, from: now - 80, power, x: a.x, y: a.y, z: a.z, g: down && { ...down } };
+    if (!peak && power > 7 && now - lastSwing > 450) {
+      peak = { start: now, at: now, from: now - 150, power, x: a.x, y: a.y, z: a.z, g: down && { ...down } };
       pending = setTimeout(finish, 260); // in case the sensor goes quiet
     }
     if (!peak) return;
-    peak.power = Math.max(peak.power, power);
-    if (now - peak.start >= 220 || (now - peak.start >= 60 && power < peak.power * 0.45)) { clearTimeout(pending); finish(); }
+    if (power > peak.power) { peak.power = power; peak.at = now; }
+    if (now - peak.start >= 220 || (now - peak.start >= 60 && power < peak.power * 0.6)) { clearTimeout(pending); finish(); }
   };
   $('start').onclick = async () => {
     try {
