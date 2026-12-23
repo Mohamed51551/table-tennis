@@ -1,10 +1,10 @@
 <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Table Tennis</title>
 <style>body{margin:0;touch-action:manipulation;background:#07101c;color:#fff;font:16px system-ui}canvas{display:block;position:fixed;inset:0}
-#hud{position:fixed;top:12px;left:16px;text-shadow:0 1px 3px #000}#qr{background:#fff;padding:8px;width:160px}
+#hud{position:fixed;top:12px;left:16px;z-index:10;max-width:min(280px,40vw);overflow-wrap:anywhere;pointer-events:none;text-shadow:0 1px 3px #000}#qr{background:#fff;padding:8px;width:160px}
 #phone{padding:20px}button{display:block;width:100%;padding:22px;margin:12px 0;font:inherit;border:0;border-radius:10px;background:#c4161c;color:#fff}[hidden]{display:none}a{color:#9cf}</style>
 <div id="hud" hidden><p id="score" style="font-size:28px">You 0, AI 0</p><p id="status">Starting…</p><div id="qr"></div><p id="addr"></p><p id="swing" style="font-size:26px"></p></div>
-<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 13</p><p id="hit">No swing yet</p>
+<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 15</p><p id="hit">No swing yet</p>
 <button id="start">Tap to play</button><button id="calibrate">Calibrate</button><button id="recentre">Recentre</button>
 <p>Hold the bottom of the phone like a handle, top pointing up, screen facing the laptop, then tap. Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
 <script>addEventListener('error', e => { const p = document.createElement('p');
@@ -74,7 +74,7 @@ function game() {
   try { id = localStorage.ttId; } catch {}
   id ||= 'tt-' + (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).slice(0, 12);
   try { localStorage.ttId = id; } catch {}
-  const url = location.origin + location.pathname + '?v=13#' + id;
+  const url = location.origin + location.pathname + '?v=15#' + id;
   if (location.protocol !== 'https:') {
     $('qr').hidden = true;
     $('addr').textContent = 'Phones cannot open this copy. Open your https://…github.io address instead.';
@@ -89,7 +89,7 @@ function game() {
   let last = 0, push = 0, heard = -1e9;
   const face = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
   const fwd = new THREE.Vector3(0, 0, -1), nrm = new THREE.Vector3(), top = new THREE.Vector3();
-  let backhand = false, strokeAt = -1e9;
+  let backhand = false, strokeAt = -1e9, played = false, showQR = false;
   const grip = new THREE.Quaternion(), twist = new THREE.Quaternion(), turn = new THREE.Euler();
   const level = () => {
     fwd.set(0, 0, 1).applyQuaternion(raw).setY(0);
@@ -117,7 +117,7 @@ function game() {
     if (m.type === 'swing') {
       const before = hist.find(h => performance.now() - h.t < 160) || pose(); // face as the swing began
       top.set(m.x || 0, m.y || 0, m.z || 0).applyQuaternion(raw).applyQuaternion(hinv).normalize();
-      stroke = { ...before, brush: top.y, x: top.x }; swungAt = strokeAt = performance.now(); power = Math.min((m.power || 8) / 25, 1); push = Math.max(0.4, Math.min((m.power || 8) / 30, 1));  }
+      stroke = { ...before, brush: top.y, x: top.x }; played = true; showQR = false; swungAt = strokeAt = performance.now(); power = Math.min((m.power || 8) / 25, 1); push = Math.max(0.4, Math.min((m.power || 8) / 30, 1));  }
   };
   const net = mqtt.connect(BROKER);
   net.on('connect', () => net.subscribe(`ttg/${id}/up`));
@@ -195,10 +195,15 @@ function game() {
   try { const v = localStorage.getItem('tt-level'); if (v !== null && LEVELS[v]) aiLevel = +v; best = +localStorage.getItem('tt-best') || 0; } catch {}
   const levelButton = document.createElement('button');
   levelButton.id = 'ai-level';
-  levelButton.style.cssText = 'position:fixed;right:12px;top:12px;z-index:20;padding:8px 14px;font:600 14px system-ui;border:0;border-radius:8px;cursor:pointer;background:#fff;color:#111';
+  levelButton.style.cssText = 'position:fixed;right:12px;top:12px;width:auto;min-height:0;margin:0;z-index:20;padding:8px 14px;font:600 14px system-ui;border:0;border-radius:8px;cursor:pointer;background:#fff;color:#111';
   const showLevel = () => { levelButton.textContent = `AI: ${LEVELS[aiLevel].name}`; };
   levelButton.onclick = () => { aiLevel = (aiLevel + 1) % LEVELS.length; showLevel(); levelButton.blur(); try { localStorage.setItem('tt-level', aiLevel); } catch {} };
   showLevel(); document.body.append(levelButton);
+  const qrButton = document.createElement('button');
+  qrButton.id = 'qr-button'; qrButton.textContent = 'QR code';
+  qrButton.style.cssText = levelButton.style.cssText + ';top:54px';
+  qrButton.onclick = () => { showQR = !showQR; qrButton.blur(); };
+  document.body.append(qrButton);
   let lane = 0;
   const place = () => { // left, middle or right: usually away from you, sometimes the same side again
     const lanes = [-0.52, 0, 0.52], away = lanes.filter(x => x !== lane);
@@ -380,7 +385,7 @@ function game() {
     if (!Number.isFinite(raw.w)) raw.identity();
     trail.forEach(m => { if (!ok(m.position)) m.position.set(0, 1, 0); });
     drawBoard();
-    $('qr').style.display = $('addr').style.display = live ? 'none' : '';
+    $('qr').style.display = $('addr').style.display = live && played && !showQR ? 'none' : '';
     camera.position.x += (player.position.x * 0.25 - camera.position.x) * k * 0.2;
     renderer.render(scene, camera);
   });
