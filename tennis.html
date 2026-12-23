@@ -4,7 +4,7 @@
 #hud{position:fixed;top:12px;left:16px;z-index:10;max-width:min(280px,40vw);overflow-wrap:anywhere;pointer-events:none;text-shadow:0 1px 3px #000}#qr{background:#fff;padding:8px;width:160px}
 #phone{padding:20px}button{display:block;width:100%;padding:22px;margin:12px 0;font:inherit;border:0;border-radius:10px;background:#c4161c;color:#fff}[hidden]{display:none}a{color:#9cf}</style>
 <div id="hud" hidden><p id="score" style="font-size:28px">You 0, AI 0</p><p id="status">Starting…</p><div id="qr"></div><p id="addr"></p><p id="swing" style="font-size:26px"></p></div>
-<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 17</p><p id="hit">No swing yet</p>
+<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 19</p><p id="hit">No swing yet</p>
 <button id="start">Tap to play</button><button id="calibrate">Calibrate</button><button id="recentre">Recentre</button><button id="stop">Stop sensors</button>
 <p>Hold the bottom of the phone like a handle, top pointing up, screen facing the laptop, then tap. Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
 <script>addEventListener('error', e => { const p = document.createElement('p');
@@ -74,7 +74,7 @@ function game() {
   try { id = localStorage.ttId; } catch {}
   id ||= 'tt-' + (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).slice(0, 12);
   try { localStorage.ttId = id; } catch {}
-  const url = location.origin + location.pathname + '?v=17#' + id;
+  const url = location.origin + location.pathname + '?v=19#' + id;
   if (location.protocol !== 'https:') {
     $('qr').hidden = true;
     $('addr').textContent = 'Phones cannot open this copy. Open your https://…github.io address instead.';
@@ -91,20 +91,23 @@ function game() {
   const fwd = new THREE.Vector3(0, 0, -1), nrm = new THREE.Vector3(), top = new THREE.Vector3();
   let backhand = false, strokeAt = -1e9, played = false, showQR = false;
   const grip = new THREE.Quaternion(), twist = new THREE.Quaternion(), turn = new THREE.Euler();
+  let rest = 0, influence = 0.5, gameSpeed = 1, training = null, lastId = 0;
+  try { rest = +localStorage.getItem('tt-rest') || 0; influence = +(localStorage.getItem('tt-influence') ?? 0.5); gameSpeed = +localStorage.getItem('tt-speed') || 1; } catch {}
+  const save = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
   const level = () => {
     fwd.set(0, 0, 1).applyQuaternion(raw).setY(0);
     if (fwd.lengthSq() < 0.01) fwd.set(0, 0, -1);
     fwd.normalize();
   };
   const hinv = new THREE.Quaternion(), mine = new THREE.Quaternion(), hist = [];
-  let stroke = { aim: 0, lift: 0, backhand: false, brush: 0 };
+  let stroke = { aim: 0, lift: 0, backhand: false, brush: 0, x: 0, side: 0, grip: 1 };
   const pose = () => {
     hinv.setFromAxisAngle(up, -Math.atan2(-fwd.x, -fwd.z));
     mine.copy(hinv).multiply(raw);
     nrm.set(0, 0, 1).applyQuaternion(mine);
     if (Math.abs(nrm.z) > 0.35 && performance.now() - strokeAt > 400) backhand = nrm.z > 0; // forehand: red face toward the opponent
     const d = backhand ? -1 : 1;
-    return { aim: THREE.MathUtils.clamp(nrm.x * d, -0.7, 0.7), lift: THREE.MathUtils.clamp(nrm.y * d, -0.6, 0.6), backhand };
+    return { aim: THREE.MathUtils.clamp(nrm.x * d, -0.7, 0.7), lift: THREE.MathUtils.clamp((nrm.y - (d > 0 ? rest : 0)) * d, -0.6, 0.6), backhand };
   };
   let swungAt = -1e9, power = 0, skipped = false;
   const onData = m => {
@@ -115,13 +118,42 @@ function game() {
     }
     if (m.type === 'calibrate' || m.type === 'recentre') {
       const upright = last && Math.hypot(...off.set(0, 0, 1).applyQuaternion(raw).setY(0).toArray()) > 0.5;
-      if (upright) { level(); push = 0; backhand = false; hist.length = 0; }
+      if (upright) { level(); rest = THREE.MathUtils.clamp(off.set(0, 0, 1).applyQuaternion(raw).y, -0.35, 0.35); save('tt-rest', rest); push = 0; backhand = false; hist.length = 0; }
       $('swing').textContent = upright ? 'Calibrated ✓' : 'Not calibrated: hold the phone upright, screen facing the laptop';
     }
-    if (m.type === 'swing') {
-      const before = hist.find(h => performance.now() - h.t < 160) || pose(); // face as the swing began
-      top.set(m.x || 0, m.y || 0, m.z || 0).applyQuaternion(raw).applyQuaternion(hinv).normalize();
-      stroke = { ...before, brush: top.y, x: top.x }; played = true; showQR = false; if (hitter === 'ai' && !held && wait <= 0 && !over && !paused) stats.swings++; swungAt = strokeAt = performance.now(); power = Math.min((m.power || 8) / 25, 1); push = Math.max(0.4, Math.min((m.power || 8) / 30, 1));  }
+    if (m.type === 'swing' && Array.isArray(m.samples) && m.samples.length && m.samples.length <= 40 && m.samples.every(q => Array.isArray(q) && q.length === 7 && q.every(Number.isFinite))
+        && m.power > 0 && m.power < 300 && !(m.id <= lastId && lastId - m.id < 5000)) {
+      lastId = m.id || 0;
+      const now = performance.now(), q = new THREE.Quaternion(), turnTo = (a, b2, g) => q.setFromEuler(e.set(b2 * DEG, a * DEG, -g * DEG, 'YXZ')).multiply(screenFix);
+      // racket face: the orientation as the swing began
+      const keep = raw.clone(); raw.copy(turnTo(...m.samples[0].slice(4))); const face = pose(); raw.copy(keep);
+      // some phones (notably iPhones) report acceleration with the opposite sign: gravity tells which
+      const g = Number.isFinite(m.gx + m.gy + m.gz) ? new THREE.Vector3(0, 1, 0).applyQuaternion(turnTo(...m.samples[0].slice(4)).clone().invert()).dot(new THREE.Vector3(m.gx, m.gy, m.gz)) : 0;
+      const sign = g < -3 ? -1 : 1;
+      // velocity = acceleration over time, each sample turned by its own orientation; stop at top speed
+      const v = new THREE.Vector3(), best = new THREE.Vector3(), before = new THREE.Vector3();
+      let path = 0, bestPath = 1;
+      m.samples.forEach(([t, x, y, z, a, b2, g2], i) => {
+        const acc = new THREE.Vector3(x, y, z).multiplyScalar(sign).applyQuaternion(turnTo(a, b2, g2)).applyQuaternion(hinv);
+        if (acc.length() < 1.5) acc.set(0, 0, 0); // sensor noise
+        if (i) {
+          const step = before.clone().add(acc).multiplyScalar(0.5 * Math.min(Math.max(t - m.samples[i - 1][0], 0), 50) / 1000);
+          v.add(step); path += step.length();
+          if (v.length() > best.length()) { best.copy(v); bestPath = path; }
+        }
+        before.copy(acc);
+      });
+      const speed = best.length(), grip = Math.min(1, speed / (bestPath || 1));
+      top.copy(best).normalize();
+      stroke = { ...face, face: face.aim, aim: THREE.MathUtils.clamp(face.aim + top.x * influence, -0.62, 0.62), x: top.x, brush: top.y,
+        side: THREE.MathUtils.clamp(top.x - face.aim, -1, 1) * grip, grip, speed };
+      power = Math.min((m.power / 25 + speed / 2.5) / 2, 1); push = Math.max(0.4, power);
+      played = true; showQR = false; if (hitter === 'ai' && !held && wait <= 0 && !over && !paused) stats.swings++;
+      swungAt = strokeAt = now;
+      const arrow = '→↗↑↖←↙↓↘'[(Math.round(Math.atan2(top.y, top.x) / (Math.PI / 4)) + 8) % 8];
+      $('swing').textContent = `${face.backhand ? 'Backhand' : 'Forehand'} swing ${arrow}${grip < 0.5 ? ' (unsteady reading)' : ''}`;
+      if (training) drill();
+    }
   };
   const net = mqtt.connect(BROKER);
   net.on('connect', () => net.subscribe(`ttg/${id}/up`));
@@ -194,6 +226,13 @@ function game() {
     }
     return false;
   };
+  const shot = () => {
+    const c = THREE.MathUtils.clamp;
+    return { tx: c(stroke.aim, -0.62, 0.62), tz: c(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8),
+      T: c(0.66 - power * 0.22 + stroke.brush * 0.07, 0.42, 0.74), spin: c(2 + stroke.brush * 8 * (0.5 + stroke.grip / 2) - stroke.lift * 6, -6, 9), side: c(stroke.side * 1.5, -1.5, 1.5) };
+  };
+  const where = x => x < -0.2 ? 'left' : x > 0.2 ? 'right' : 'middle';
+  const describe = x => (stroke.backhand ? 'Backhand ' : 'Forehand ') + (b.spin > 5 ? 'topspin' : b.spin < 0 ? 'backspin' : 'drive') + ' to the ' + where(x);
   const aiReach = s => s.p.z < -1.3 || (s.v.y < 0 && s.p.y < 0.9 && s.p.z < -0.2);
   const shoot = (tx, tz, T, spin, side = 0) => { // find the velocity that lands at (tx, tz)
     b.spin = spin; b.side = side; bounces = 0;
@@ -229,6 +268,7 @@ function game() {
   const LEVELS = [{ name: 'Normal', speed: 7, delay: 220, t: 1.08, miss: 1, floor: 0.04, width: 0.65 }, { name: 'Hard', speed: 11, delay: 110, t: 0.9, miss: 0.45, floor: 0.02, width: 1 }, { name: 'Pro', speed: 17, delay: 30, t: 0.8, miss: 0.22, floor: 0.015, width: 1.08 }];
   let aiLevel = 1, best = 0;
   try { const v = localStorage.getItem('tt-level'); if (v !== null && LEVELS[v]) aiLevel = +v; best = +localStorage.getItem('tt-best') || 0; } catch {}
+  let closeMenu = () => {};
   const levelButton = document.createElement('button');
   levelButton.id = 'ai-level';
   levelButton.style.cssText = 'position:fixed;right:12px;top:12px;width:auto;min-height:0;margin:0;z-index:20;padding:8px 14px;font:600 14px system-ui;border:0;border-radius:8px;cursor:pointer;background:#fff;color:#111';
@@ -248,6 +288,28 @@ function game() {
   };
   const pauseButton = button('Pause', 96, el => { paused = !paused; el.textContent = paused ? 'Resume' : 'Pause'; });
   button('Restart', 138, () => restart());
+  button('Training', 180, () => { const was = training; restart(); if (!was) { training = { n: 0, ok: 0 }; wait = 0; hitter = 'you'; coach.hidden = false; ask(''); } });
+  button('', 0, el => { gameSpeed = gameSpeed === 1 ? 0.65 : 1; save('tt-speed', gameSpeed); el.textContent = gameSpeed === 1 ? 'Speed: real' : 'Speed: relaxed'; }).textContent = gameSpeed === 1 ? 'Speed: real' : 'Speed: relaxed';
+  const bar = document.createElement('div');
+  bar.style.cssText = 'position:fixed;right:12px;top:60px;z-index:35;display:none;flex-direction:column;align-items:stretch;gap:8px;width:220px;max-height:calc(100% - 90px);overflow:auto;background:#0d1b33f2;padding:12px;border-radius:14px';
+  for (const el of [...document.body.children].filter(x => x.tagName === 'BUTTON')) {
+    el.style.cssText = 'position:static;width:auto;min-height:0;margin:0;padding:9px 14px;font:600 14px system-ui;border:0;border-radius:8px;cursor:pointer;background:#fff;color:#111';
+    bar.append(el);
+  }
+  const slide = document.createElement('label');
+  slide.style.cssText = 'font:14px system-ui;display:flex;gap:6px;align-items:center;padding:0 6px';
+  slide.innerHTML = 'Swing aim <input type="range" min="0" max="1" step="0.1">';
+  slide.firstElementChild.value = influence;
+  slide.firstElementChild.oninput = e => { influence = +e.target.value; save('tt-influence', influence); e.target.blur(); };
+  bar.append(slide); document.body.append(bar);
+  // one Pause button: opens the menu and stops the game, press again to resume
+  document.body.append(pauseButton);
+  pauseButton.style.cssText += ';position:fixed;right:12px;top:12px;z-index:36';
+  const setMenu = open => { paused = open; bar.style.display = open ? 'flex' : 'none'; pauseButton.textContent = open ? '▶ Resume' : '❚❚ Pause'; };
+  pauseButton.onclick = () => { pauseButton.blur(); setMenu(!paused); };
+  addEventListener('keydown', e => { if (e.key === 'Escape' || e.key === 'p') setMenu(!paused); });
+  closeMenu = () => setMenu(false);
+  setMenu(false);
   let lane = 0;
   const place = () => { // left, middle or right: usually away from you, sometimes the same side again
     const lanes = [-0.52, 0, 0.52], away = lanes.filter(x => x !== lane);
@@ -276,15 +338,16 @@ function game() {
   panel.style.cssText = 'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:30;background:#0d1b33;border:2px solid #ffd23f;border-radius:16px;padding:24px 36px;text-align:center;min-width:260px';
   panel.hidden = true; document.body.append(panel);
   const banner = document.createElement('div');
-  banner.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:25;background:#a15c00;padding:10px 18px;border-radius:10px;text-align:center';
+  banner.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:25;background:#a15c00;padding:10px 18px;border-radius:10px;text-align:center';
   banner.hidden = true; document.body.append(banner);
   const restart = () => {
+    training = null; coach.hidden = true; closeMenu();
     you = ai = rally = bounces = swing = push = power = acc = lane = 0;
     over = held = serving = skipped = paused = false;
     hitter = 'ai'; wait = 2; contact = null; swungAt = strokeAt = flashAt = -1e9;
     b.p.set(0, 1, 0); b.v.set(0, 0, 0); b.spin = b.side = 0; ball.visible = false;
-    stroke = { aim: 0, lift: 0, backhand, brush: 0 };
-    clearStats(); rallyShots = 0; panel.hidden = true; pauseButton.textContent = 'Pause';
+    stroke = { aim: 0, lift: 0, backhand, brush: 0, x: 0, side: 0, grip: 1 };
+    clearStats(); rallyShots = 0; panel.hidden = true; 
     $('score').textContent = 'You 0, AI 0'; $('swing').textContent = '';
   };
   const showResult = () => {
@@ -293,6 +356,21 @@ function game() {
     const again = document.createElement('button');
     again.textContent = 'Play again'; again.style.cssText = levelButton.style.cssText + ';position:static;background:#ffd23f';
     again.onclick = restart; panel.append(again); panel.hidden = false;
+  };
+  const coach = document.createElement('div');
+  coach.style.cssText = 'position:fixed;right:12px;top:64px;max-width:300px;z-index:25;background:#0d1b33e6;border-radius:12px;padding:12px 16px;line-height:1.5';
+  coach.hidden = true; document.body.append(coach);
+  const DRILLS = [['left', q => q.tx < -0.2], ['middle', q => Math.abs(q.tx) <= 0.2], ['right', q => q.tx > 0.2], ['deep', q => q.tz < -1.05], ['short', q => q.tz > -0.95],
+    ['high', () => stroke.brush > 0.3], ['low', () => stroke.brush < -0.3], ['fast', () => power > 0.6], ['slow', () => power < 0.45], ['topspin', q => q.spin > 5], ['backspin', q => q.spin < 0], ['sidespin', q => Math.abs(q.side) > 0.6]];
+  const ask = result => { coach.innerHTML = `<b>Swing: ${DRILLS[training.n % DRILLS.length][0].toUpperCase()}</b><br>Accuracy ${training.n ? Math.round(100 * training.ok / training.n) : 0}% (${training.ok}/${training.n})${result}`; };
+  const drill = () => {
+    if (paused || training.flying) return;
+    b.p.set(0, 1, 1.45);
+    const q = shot(), [name, test] = DRILLS[training.n % DRILLS.length], good = test(q);
+    contact = { p: b.p.clone(), t: performance.now(), tx: q.tx, tz: q.tz }; impact();
+    shoot(q.tx, q.tz, q.T, q.spin, q.side); training.flying = true; training.n++; training.ok += good;
+    training.report = landed => ask(`<hr>Asked ${name}: ${good ? '✓' : '✗'}<br>${describe(q.tx)}<br>Power ${Math.round(power * 100)}%, spin ${q.spin.toFixed(1)}, side ${q.side.toFixed(1)}<br>Target: ${where(q.tx)}<br>Landed: ${landed}`);
+    training.report('in flight…');
   };
   const serve = () => {
     if (over) return;
@@ -303,6 +381,16 @@ function game() {
     shoot(b.p.x * 0.6, -0.75, 0.3, 0); swing = 1; click(900);
   };
   const physics = h => {
+    if (training) {
+      if (training.flying) {
+        const z0 = b.p.z, hit = step(b, h), net = z0 * b.p.z <= 0 && b.p.y < 0.93;
+        if (hit || net || b.p.y < 0.3) {
+          impact(); training.flying = false;
+          training.report(hit ? `${where(b.p.x)}, ${Math.round(Math.hypot(b.p.x - contact.tx, b.p.z - contact.tz) * 100)} cm from target` : net ? 'in the net' : 'off the table');
+        }
+      }
+      return;
+    }
     if (over) return;
     if (wait > 0) { wait -= h; if (wait <= 0) serve(); return; }
     if (held) {
@@ -319,7 +407,7 @@ function game() {
       const side = b.p.z > 0 ? 'you' : 'ai';
       if (serving && side === hitter) {
         serving = false;
-        if (side === 'you') { shoot(THREE.MathUtils.clamp(face.x, -0.5, 0.5), -0.8, 0.55, 2); }
+        if (side === 'you') { shoot(THREE.MathUtils.clamp(stroke.aim, -0.5, 0.5), -0.8, 0.55, 2 + stroke.brush * 4, stroke.side); }
         else { shoot(place(), 0.8, 0.54, rnd(2.5), rnd(1.5)); say('spin serve'); }
       } else
       if (side === hitter || ++bounces > 1) return point(side === 'ai');
@@ -334,10 +422,11 @@ function game() {
       b.p.y = Math.max(b.p.y, 0.85);
       shoot(clamp(stroke.aim, -0.62, 0.62), clamp(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8),
         0.66 - power * 0.22, clamp(2 + stroke.brush * 8 - stroke.lift * 6, -6, 9));
-      const tx = clamp(stroke.aim, -0.62, 0.62), tz = clamp(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8);
-      stats.hits++; rallyShots++; stats.fastest = Math.max(stats.fastest, b.v.length());
+      const { tx, tz, T, spin, side } = shot();
+      stats.hits++; rallyShots++;
       contact = { p: b.p.clone(), t: performance.now(), tx, tz }; impact();
-      say((stroke.backhand ? 'Backhand ' : 'Forehand ') + (b.spin > 5 ? 'topspin' : b.spin < 0 ? 'backspin' : 'drive') + ' to the ' + (tx < -0.2 ? 'left' : tx > 0.2 ? 'right' : 'middle')); click(800, 0.5);
+      shoot(tx, tz, T, spin, side); stats.fastest = Math.max(stats.fastest, b.v.length());
+      say(describe(tx)); click(800, 0.5);
     }
     if (hitter === 'you' && !skipped && bounces === 1 && aiReach(b)) {
       // it misses more when your ball is hard, wide or heavy with spin
@@ -432,7 +521,7 @@ function game() {
     const kp = 1 - Math.exp(-dt * 10);
     home.x += (tx - home.x) * kp; home.y += (ty - home.y) * kp;
     const t = clamp((now - strokeAt) / 380, 0, 1), arc = Math.sin(Math.PI * t), side = backhand ? 1 : -1;
-    player.position.set(home.x + side * arc * 0.14, home.y + arc * stroke.brush * 0.15, 1.5 - arc * (0.22 + power * 0.18));
+    player.position.set(home.x + arc * (stroke.x || side) * 0.18, home.y + arc * stroke.brush * 0.18, 1.5 - arc * (0.22 + power * 0.18));
     turn.set((backhand ? 1 : -1) * ph.lift * 0.4, (backhand ? 0 : Math.PI) - ph.aim * 0.6 + side * arc * 0.35, (backhand ? 0.65 : -0.65), 'ZYX');
     player.quaternion.slerp(twist.setFromEuler(turn), 1 - Math.exp(-dt * 16));
     const w = contact ? 1 - (now - contact.t) / 250 : 0;
@@ -440,14 +529,14 @@ function game() {
     if (!Number.isFinite(player.position.x + player.position.y + player.position.z)) { home.set(0.14, 0.92, 1.5); player.position.copy(home); }
     // aim ring: where your shot will go
     const sent = contact && now - contact.t < 700;
-    aimRing.visible = live && (sent || held || (hitter === 'ai' && wait <= 0));
+    aimRing.visible = live && (sent || held || training || (hitter === 'ai' && wait <= 0));
     aimRing.material.color.set(sent ? 0xffd23f : 0x35ffd0);
     if (sent) aimRing.position.set(contact.tx, 0.767, contact.tz);
     else aimRing.position.set(clamp(ph.aim, -0.62, 0.62), 0.767, held ? -0.8 : clamp(-0.95 - ph.lift * 0.4, -1.2, -0.8));
     const age = (now - flashAt) / 320;
     flash.visible = age < 1; flash.scale.setScalar(1 + age * 3); flash.material.opacity = 1 - age;
     push *= Math.exp(-dt * 7);
-    if (live && !paused) for (acc += dt * 0.65; acc >= STEP; acc -= STEP) physics(STEP);
+    if (live && !paused) for (acc += dt * gameSpeed; acc >= STEP; acc -= STEP) physics(STEP);
     ball.position.copy(b.p); ball.visible = wait <= 0;
     if (!Number.isFinite(b.p.x + b.p.y + b.p.z + b.v.x + b.v.y + b.v.z)) { b.p.set(0, 1, 0); b.v.set(0, 0, 0); wait = 1; }
     // the opponent always stands at the far end and only steps in for short balls
@@ -496,21 +585,29 @@ function controller(id) {
   net.on('connect', () => { net.subscribe(`ttg/${id}/down`); $('conn').textContent = 'Relay reached, looking for the laptop…'; });
   net.on('message', (topic, data) => {
     heard = Date.now();
-    $('conn').textContent = `Linked to laptop, ${Math.round(performance.now() - JSON.parse(data).t)} ms`;
+    let m;
+    try { m = JSON.parse(data); } catch { return; }
+    const ms = performance.now() - m?.t;
+    if (m?.type !== 'ping' || !(ms >= 0 && ms < 10000)) return;
+    $('conn').textContent = `Linked to laptop, ${Math.round(ms)} ms`;
   });
   net.on('error', err => $('conn').textContent = 'Relay problem: ' + err.message);
   net.on('close', () => $('conn').textContent = 'Cannot reach the relay, retrying. Try another network.');
-  setInterval(() => {
+  const ping = () => {
     send({ type: 'ping', t: performance.now() });
     if (net.connected && heard && Date.now() - heard > 5000) $('conn').textContent = 'Laptop not answering. Keep its tab open and visible.';
-  }, 1500);
+  };
+  let pinger = setInterval(ping, 1500);
   const onOrient = e => {
-    if (e.alpha === null || Date.now() - sent < 20) return;
+    if (e.alpha === null) return;
+    ori = [e.alpha, e.beta, e.gamma];
+    if (Date.now() - sent < 20) return;
     sent = Date.now();
     $('perm').textContent = 'Sensors on';
     send({ type: 'orient', a: e.alpha, b: e.beta, g: e.gamma });
   };
-  let peak = null, playing = false, gravity = null;
+  let peak = null, playing = false, down = null, ori = null;
+  const buf = [];
   let lock = null, pending = [];
   const stayAwake = async () => {
     playing = true;
@@ -521,27 +618,36 @@ function controller(id) {
     } catch {}
   };
   document.addEventListener('visibilitychange', () => { if (playing && !document.hidden) stayAwake(); });
+  const finish = () => {
+    if (!peak) return;
+    const samples = buf.filter(q => q[0] >= peak.from).map(q => [q[0] - peak.from, ...q.slice(1)]).slice(-30);
+    send({ type: 'swing', power: peak.power, samples, id: Date.now(), gx: down?.x, gy: down?.y, gz: down?.z });
+    navigator.vibrate?.(20); $('hit').textContent = `Swing sent: ${Math.round(peak.power)}`; peak = null; lastSwing = Date.now();
+  };
   const onMotion = e => {
     let a = e.acceleration;
     const r = e.rotationRate, now = Date.now(), t = e.accelerationIncludingGravity;
+    if (t && t.x !== null) { down ||= { x: t.x, y: t.y, z: t.z }; for (const k of ['x', 'y', 'z']) down[k] += (t[k] - down[k]) * 0.08; }
     if (!a || a.x === null) { // no linear acceleration: remove gravity ourselves
       if (!t || t.x === null) return;
-      gravity ||= { x: t.x, y: t.y, z: t.z };
-      for (const k of ['x', 'y', 'z']) gravity[k] += (t[k] - gravity[k]) * 0.08;
-      a = { x: t.x - gravity.x, y: t.y - gravity.y, z: t.z - gravity.z };
+      a = { x: t.x - down.x, y: t.y - down.y, z: t.z - down.z };
     }
-    const power = Math.hypot(a.x, a.y, a.z);
-    const wrist = r ? Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0) : 0;
-    if (peak) { if (power > peak.power) Object.assign(peak, { power, x: a.x, y: a.y, z: a.z }); return; }
-    if ((power > 5 || (wrist > 200 && power > 2)) && now - lastSwing > 420) {
-      lastSwing = now; peak = { type: 'swing', power, x: a.x, y: a.y, z: a.z };
-      pending.push(setTimeout(() => { if (!peak) return; const power = peak.power; send(peak); peak = null; navigator.vibrate?.(20); $('hit').textContent = `Swing sent: ${Math.round(power)}`; }, 35));
+    if (!ori) return;
+    const power = Math.hypot(a.x, a.y, a.z), wrist = r ? Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0) : 0;
+    buf.push([now, a.x, a.y, a.z, ...ori]); while (buf[0][0] < now - 400) buf.shift();
+    if (!peak && (power > 5 || (wrist > 200 && power > 2)) && now - lastSwing > 300) {
+      peak = { start: now, from: now - 80, power };
+      pending = [setTimeout(finish, 260)]; // in case the sensor goes quiet
     }
+    if (!peak) return;
+    peak.power = Math.max(peak.power, power);
+    if (now - peak.start >= 220 || (now - peak.start >= 60 && power < peak.power * 0.45)) { pending.forEach(clearTimeout); finish(); }
   };
   $('start').onclick = async () => {
     try {
       for (const E of [window.DeviceOrientationEvent, window.DeviceMotionEvent])
         if (E?.requestPermission && await E.requestPermission() !== 'granted') throw 0;
+      pinger ||= setInterval(ping, 1500);
       addEventListener('deviceorientation', onOrient); addEventListener('devicemotion', onMotion);
       $('perm').textContent = 'Waiting for sensor data…';
       pending.forEach(clearTimeout); pending = [setTimeout(() => send({ type: 'calibrate' }), 700)];
@@ -550,7 +656,7 @@ function controller(id) {
   };
   $('stop').onclick = () => {
     removeEventListener('deviceorientation', onOrient); removeEventListener('devicemotion', onMotion);
-    playing = false; gravity = null; peak = null; lock?.release().catch(() => {}); lock = null; pending.forEach(clearTimeout); pending = []; $('perm').textContent = 'Sensors off';
+    playing = false; clearInterval(pinger); pinger = 0; down = ori = null; buf.length = 0; peak = null; lock?.release().catch(() => {}); lock = null; pending.forEach(clearTimeout); pending = []; $('perm').textContent = 'Sensors off';
   };
   addEventListener('pagehide', () => $('stop').onclick());
   $('calibrate').onclick = () => send({ type: 'calibrate' });
