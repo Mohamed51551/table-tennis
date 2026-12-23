@@ -4,7 +4,7 @@
 #hud{position:fixed;top:12px;left:16px;z-index:10;max-width:min(280px,40vw);overflow-wrap:anywhere;pointer-events:none;text-shadow:0 1px 3px #000}#qr{background:#fff;padding:8px;width:160px}
 #phone{padding:20px}button{display:block;width:100%;padding:22px;margin:12px 0;font:inherit;border:0;border-radius:10px;background:#c4161c;color:#fff}[hidden]{display:none}a{color:#9cf}</style>
 <div id="hud" hidden><p id="score" style="font-size:28px">You 0, AI 0</p><p id="status">Starting…</p><div id="qr"></div><p id="addr"></p><p id="swing" style="font-size:26px"></p></div>
-<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 20</p><p id="hit">No swing yet</p>
+<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 21</p><p id="hit">No swing yet</p>
 <button id="start">Tap to play</button><button id="calibrate">Calibrate</button><button id="recentre">Recentre</button><button id="stop">Stop sensors</button>
 <p>Hold the bottom of the phone like a handle, top pointing up, screen facing the laptop, then tap. Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
 <script>addEventListener('error', e => { const p = document.createElement('p');
@@ -13,7 +13,7 @@ p.textContent = 'Error: ' + (e.message || 'a file failed to load'); document.bod
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script type="module">
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+const THREE = location.hash ? null : await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js');
 const $ = id => document.getElementById(id);
 
 const mat = (color, roughness = 0.6) => new THREE.MeshStandardMaterial({ color, roughness });
@@ -67,17 +67,56 @@ function makeWorld() {
   scene.add(player, opponent);
   return { scene, ball, player, opponent };
 }
-const BROKER = 'wss://broker.emqx.io:8084/mqtt';
+// Two independent relays at once: if one drops mid game, the other carries on
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+function relay(inbox, outbox, onMessage, onChange) {
+  const seen = new Set();
+  let n = 0;
+  const clients = BROKERS.map(url => {
+    const c = mqtt.connect(url, { keepalive: 10, connectTimeout: 8000, reconnectPeriod: 1000 });
+    c.on('connect', () => { c.subscribe(inbox); onChange(); });
+    c.on('close', onChange);
+    c.on('error', err => console.warn(url, err.message));
+    c.on('message', (topic, data) => {
+      let m;
+      try { m = JSON.parse(data); } catch { return; }
+      if (!m || typeof m !== 'object') return;
+      if (m.n) { // the same message arrives once per relay: keep the first copy
+        if (seen.has(m.n)) return;
+        seen.add(m.n);
+        if (seen.size > 500) seen.delete(seen.values().next().value);
+      }
+      onMessage(m);
+    });
+    return c;
+  });
+  return {
+    get connected() { return clients.some(c => c.connected); },
+    send(o) {
+      n = Math.max(n + 1, Date.now() * 1000);
+      const text = JSON.stringify({ ...o, n });
+      for (const c of clients) if (c.connected) c.publish(outbox, text);
+    },
+    // replace sockets that look open but no longer deliver anything
+    kick() { for (const c of clients) if (c.connected) c.end(true, {}, () => c.reconnect()); },
+  };
+}
 function game() {
   $('hud').hidden = false; document.body.style.overflow = 'hidden';
+  const keepScreen = () => { if (!document.hidden) navigator.wakeLock?.request('screen').catch(() => {}); };
+  document.addEventListener('visibilitychange', keepScreen);
+  addEventListener('pointerdown', keepScreen, { once: true });
+  keepScreen();
   let id;
   try { id = localStorage.ttId; } catch {}
   id ||= 'tt-' + (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).slice(0, 12);
   try { localStorage.ttId = id; } catch {}
-  const url = location.origin + location.pathname + '?v=20#' + id;
+  const url = location.origin + location.pathname + '?v=21#' + id;
   if (location.protocol !== 'https:') {
     $('qr').hidden = true;
     $('addr').textContent = 'Phones cannot open this copy. Open your https://…github.io address instead.';
+  } else if (!window.QRCode) {
+    $('addr').textContent = 'QR code could not load. Open on your phone: ' + url;
   } else {
     new QRCode($('qr'), { text: url, width: 160, height: 160 });
     $('addr').textContent = 'QR opens: ' + url;
@@ -162,18 +201,17 @@ function game() {
       if (training) drill();
     }
   };
-  const net = mqtt.connect(BROKER);
-  net.on('connect', () => net.subscribe(`ttg/${id}/up`));
-  net.on('error', err => $('swing').textContent = 'Relay problem: ' + err.message);
-  net.on('message', (topic, data) => {
-    let m;
-    try { m = JSON.parse(data); } catch { return; }
-    if (!m || typeof m !== 'object') return;
+  let lastOrient = 0;
+  const net = relay(`ttg/${id}/up`, `ttg/${id}/down`, m => {
+    // a late copy from the slower relay must not turn the racket back
+    if (m.type === 'orient' && m.n) {
+      if (m.n < lastOrient && lastOrient - m.n < 5e6) return;
+      lastOrient = m.n;
+    }
     heard = performance.now();
-    if (m.type === 'ping' && typeof m.on === 'boolean') sensors = m.on;
-    if (m.type === 'ping') net.publish(`ttg/${id}/down`, JSON.stringify(m));
+    if (m.type === 'ping') { if (typeof m.on === 'boolean') sensors = m.on; net.send(m); }
     else onData(m);
-  });
+  }, () => {});
 
   const { scene, ball, player, opponent } = makeWorld();
   const camera = new THREE.PerspectiveCamera(55, 1, 0.05, 50);
@@ -193,9 +231,6 @@ function game() {
   const g2 = sign.getContext('2d'); g2.fillStyle = '#fff'; g2.font = 'bold 40px system-ui'; g2.textAlign = 'center'; g2.fillText('TABLE TENNIS', 256, 46);
   const ad = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sign), transparent: true });
   for (const x of [-1.8, 0, 1.8]) { const m = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 0.18), ad); m.position.set(x, 0.38, -3.9); scene.add(m); }
-  const fans = []; scene.traverse(m => { if (m.geometry?.type === 'CapsuleGeometry' && m.position.z < -3) fans.push(m); });
-  const head = new THREE.SphereGeometry(0.085, 10, 8), skin = [0xf1c8a0, 0xc98f65, 0x8d5a3b, 0xe0ac80].map(color => new THREE.MeshStandardMaterial({ color }));
-  fans.forEach((f, i) => { const h = new THREE.Mesh(head, skin[(i * 7) % 4]); h.position.y = 0.3; f.add(h); });
   const veil = document.createElement('div');
   veil.style.cssText = 'position:fixed;inset:0;border:8px solid;opacity:0;pointer-events:none;z-index:5';
   document.body.append(veil);
@@ -315,7 +350,7 @@ function game() {
   pauseButton.style.cssText += ';position:fixed;right:12px;top:12px;z-index:36';
   const setMenu = open => { paused = open; bar.style.display = open ? 'flex' : 'none'; pauseButton.textContent = open ? '▶ Resume' : '❚❚ Pause'; };
   pauseButton.onclick = () => { pauseButton.blur(); setMenu(!paused); };
-  addEventListener('keydown', e => { if (e.key === 'Escape' || e.key === 'p') setMenu(!paused); });
+  addEventListener('keydown', e => { if (e.key === 'Escape' || e.key.toLowerCase() === 'p') setMenu(!paused); });
   closeMenu = () => setMenu(false);
   setMenu(false);
   let lane = 0;
@@ -359,7 +394,7 @@ function game() {
     $('score').textContent = 'You 0, AI 0'; $('swing').textContent = '';
   };
   const showResult = () => {
-    const accuracy = stats.swings ? Math.round(100 * stats.hits / stats.swings) : 0;
+    const accuracy = stats.swings ? Math.min(100, Math.round(100 * stats.hits / stats.swings)) : 0;
     panel.innerHTML = `<h1 style="margin:0">${you > ai ? 'You win!' : 'AI wins'}</h1><p style="font-size:40px;margin:8px">${you} : ${ai}</p><p>AI level: ${LEVELS[aiLevel].name}<br>Longest rally: ${stats.longest} shot${stats.longest === 1 ? '' : 's'}<br>Your returns: ${stats.hits}<br>Swing accuracy: ${accuracy}%<br>Fastest return: ${Math.round(stats.fastest * 3.6)} km/h</p>`;
     const again = document.createElement('button');
     again.textContent = 'Play again'; again.style.cssText = levelButton.style.cssText + ';position:static;background:#ffd23f';
@@ -428,8 +463,6 @@ function game() {
       hitter = 'you'; swungAt = -1e9; skipped = false;
       if (performance.now() - strokeAt > 300) strokeAt = performance.now();
       b.p.y = Math.max(b.p.y, 0.85);
-      shoot(clamp(stroke.aim, -0.62, 0.62), clamp(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8),
-        0.66 - power * 0.22, clamp(2 + stroke.brush * 8 - stroke.lift * 6, -6, 9));
       const { tx, tz, T, spin, side } = shot();
       stats.hits++; rallyShots++;
       contact = { p: b.p.clone(), t: performance.now(), tx, tz }; impact();
@@ -498,6 +531,13 @@ function game() {
     crowd.setMatrixAt(i, dummy.matrix); crowd.setColorAt(i, tint.setHSL(Math.random(), 0.35, 0.22));
   }
   scene.add(crowd);
+  const heads = new THREE.InstancedMesh(new THREE.SphereGeometry(0.085, 10, 8), new THREE.MeshStandardMaterial(), 160);
+  const skin = [0xf1c8a0, 0xc98f65, 0x8d5a3b, 0xe0ac80], at = new THREE.Matrix4();
+  for (let i = 0; i < 160; i++) {
+    crowd.getMatrixAt(i, at); at.elements[13] += 0.3;
+    heads.setMatrixAt(i, at); heads.setColorAt(i, tint.setHex(skin[(i * 7) % 4]));
+  }
+  scene.add(heads);
   for (let x = -3; x <= 3; x += 2) for (const z of [-3, 0]) {
     const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.05, 0.35), new THREE.MeshBasicMaterial({ color: 0xfff4dd }));
     lamp.position.set(x, 3.3, z - 1.5); scene.add(lamp);
@@ -587,36 +627,42 @@ function game() {
 
 function controller(id) {
   $('phone').hidden = false;
-  let lastSwing = 0, heard = 0, sent = 0;
-  const net = mqtt.connect(BROKER);
-  const send = o => net.connected && net.publish(`ttg/${id}/up`, JSON.stringify(o));
-  net.on('connect', () => { net.subscribe(`ttg/${id}/down`); $('conn').textContent = 'Relay reached, looking for the laptop…'; });
-  net.on('message', (topic, data) => {
+  let lastSwing = 0, heard = 0, sent = 0, kicked = 0;
+  const net = relay(`ttg/${id}/down`, `ttg/${id}/up`, m => {
+    const ms = performance.now() - m.t;
+    if (m.type !== 'ping' || !(ms >= 0 && ms < 10000)) return;
     heard = Date.now();
-    let m;
-    try { m = JSON.parse(data); } catch { return; }
-    const ms = performance.now() - m?.t;
-    if (m?.type !== 'ping' || !(ms >= 0 && ms < 10000)) return;
     $('conn').textContent = `Linked to laptop, ${Math.round(ms)} ms`;
+  }, () => {
+    if (!net.connected) $('conn').textContent = 'Cannot reach the relays, retrying. Try another network.';
+    else if (!heard) $('conn').textContent = 'Relay reached, looking for the laptop…';
   });
-  net.on('error', err => $('conn').textContent = 'Relay problem: ' + err.message);
-  net.on('close', () => $('conn').textContent = 'Cannot reach the relay, retrying. Try another network.');
+  const send = o => net.send(o);
   const ping = () => {
     send({ type: 'ping', t: performance.now(), on: playing });
-    if (net.connected && heard && Date.now() - heard > 5000) $('conn').textContent = 'Laptop not answering. Keep its tab open and visible.';
+    const now = Date.now();
+    if (net.connected && heard && now - heard > 5000) {
+      $('conn').textContent = 'Laptop not answering. Keep its tab open and visible.';
+      if (now - kicked > 10000) { kicked = now; net.kick(); }
+    }
   };
   let pinger = setInterval(ping, 1500);
+  const wake = () => { if (!document.hidden && heard && Date.now() - heard > 3000) { kicked = Date.now(); net.kick(); } };
+  document.addEventListener('visibilitychange', wake);
+  addEventListener('online', wake);
+  document.body.style.overscrollBehavior = 'none'; // a swipe down must not reload the page mid game
+  document.body.style.userSelect = document.body.style.webkitUserSelect = 'none';
   const onOrient = e => {
     if (e.alpha === null) return;
     ori = [e.alpha, e.beta, e.gamma];
-    if (Date.now() - sent < 20) return;
+    if (Date.now() - sent < 30) return;
     sent = Date.now();
     $('perm').textContent = 'Sensors on';
     send({ type: 'orient', a: e.alpha, b: e.beta, g: e.gamma });
   };
   let peak = null, playing = false, down = null, ori = null;
   const buf = [];
-  let lock = null, pending = [];
+  let lock = null, pending = 0, calibrating = 0, noSensor = 0;
   const stayAwake = async () => {
     playing = true;
     try {
@@ -626,10 +672,12 @@ function controller(id) {
     } catch {}
   };
   document.addEventListener('visibilitychange', () => { if (playing && !document.hidden) stayAwake(); });
+  addEventListener('pointerdown', () => { if (playing && (!lock || lock.released)) stayAwake(); });
   const finish = () => {
     if (!peak) return;
     const samples = buf.filter(q => q[0] >= peak.from).map(q => [q[0] - peak.from, ...q.slice(1)]).slice(-30);
-    send({ type: 'swing', power: peak.power, x: peak.x, y: peak.y, z: peak.z, samples, id: Date.now(), gx: down?.x, gy: down?.y, gz: down?.z });
+    const swing = { type: 'swing', power: peak.power, x: peak.x, y: peak.y, z: peak.z, samples, id: Date.now(), gx: peak.g?.x, gy: peak.g?.y, gz: peak.g?.z };
+    send(swing); setTimeout(() => send(swing), 150); // sent twice: the laptop ignores the repeat
     navigator.vibrate?.(20); $('hit').textContent = `Swing sent: ${Math.round(peak.power)}`; peak = null; lastSwing = Date.now();
   };
   const onMotion = e => {
@@ -643,12 +691,12 @@ function controller(id) {
     const power = Math.hypot(a.x, a.y, a.z), wrist = r ? Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0) : 0;
     buf.push([now, a.x || 0, a.y || 0, a.z || 0, ...(ori || [0, 90, 0]).map(v => v || 0)]); while (buf[0][0] < now - 400) buf.shift();
     if (!peak && (power > 4 || (wrist > 180 && power > 2)) && now - lastSwing > 300) {
-      peak = { start: now, from: now - 80, power, x: a.x, y: a.y, z: a.z };
-      pending = [setTimeout(finish, 260)]; // in case the sensor goes quiet
+      peak = { start: now, from: now - 80, power, x: a.x, y: a.y, z: a.z, g: down && { ...down } };
+      pending = setTimeout(finish, 260); // in case the sensor goes quiet
     }
     if (!peak) return;
     peak.power = Math.max(peak.power, power);
-    if (now - peak.start >= 220 || (now - peak.start >= 60 && power < peak.power * 0.45)) { pending.forEach(clearTimeout); finish(); }
+    if (now - peak.start >= 220 || (now - peak.start >= 60 && power < peak.power * 0.45)) { clearTimeout(pending); finish(); }
   };
   $('start').onclick = async () => {
     try {
@@ -657,13 +705,14 @@ function controller(id) {
       pinger ||= setInterval(ping, 1500);
       addEventListener('deviceorientation', onOrient); addEventListener('devicemotion', onMotion);
       $('perm').textContent = 'Waiting for sensor data…';
-      pending.forEach(clearTimeout); pending = [setTimeout(() => send({ type: 'calibrate' }), 700)];
+      clearTimeout(calibrating); calibrating = setTimeout(() => send({ type: 'calibrate' }), 700);
+      clearTimeout(noSensor); noSensor = setTimeout(() => { if (!ori) $('perm').textContent = 'No sensor data. Open this page in Safari or Chrome and allow motion.'; }, 3000);
       stayAwake();
     } catch { $('perm').textContent = 'Motion access blocked. Reopen this page and tap Allow.'; }
   };
   $('stop').onclick = () => {
     removeEventListener('deviceorientation', onOrient); removeEventListener('devicemotion', onMotion);
-    playing = false; clearInterval(pinger); pinger = 0; down = ori = null; buf.length = 0; peak = null; lock?.release().catch(() => {}); lock = null; pending.forEach(clearTimeout); pending = []; $('perm').textContent = 'Sensors off';
+    playing = false; clearInterval(pinger); pinger = 0; down = ori = null; buf.length = 0; peak = null; lock?.release().catch(() => {}); lock = null; [pending, calibrating, noSensor].forEach(clearTimeout); $('perm').textContent = 'Sensors off';
   };
   addEventListener('pagehide', () => $('stop').onclick());
   $('calibrate').onclick = () => send({ type: 'calibrate' });
