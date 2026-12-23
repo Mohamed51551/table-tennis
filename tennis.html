@@ -4,7 +4,7 @@
 #hud{position:fixed;top:12px;left:16px;z-index:10;max-width:min(280px,40vw);overflow-wrap:anywhere;pointer-events:none;text-shadow:0 1px 3px #000}#qr{background:#fff;padding:8px;width:160px}
 #phone{padding:20px}button{display:block;width:100%;padding:22px;margin:12px 0;font:inherit;border:0;border-radius:10px;background:#c4161c;color:#fff}[hidden]{display:none}a{color:#9cf}</style>
 <div id="hud" hidden><p id="score" style="font-size:28px">You 0, AI 0</p><p id="status">Starting…</p><div id="qr"></div><p id="addr"></p><p id="swing" style="font-size:26px"></p></div>
-<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 23</p><p id="hit">No swing yet</p>
+<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 24</p><p id="hit">No swing yet</p>
 <button id="start">Tap to play</button><button id="calibrate">Calibrate</button><button id="recentre">Recentre</button><button id="stop">Stop sensors</button>
 <p>Hold the bottom of the phone like a handle, top pointing up, then tap. You have 3 seconds to turn the screen to face the laptop; the phone buzzes when ready (if it can). Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
 <script>addEventListener('error', e => { const p = document.createElement('p');
@@ -111,7 +111,7 @@ function game() {
   try { id = localStorage.ttId; } catch {}
   id ||= 'tt-' + (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).slice(0, 12);
   try { localStorage.ttId = id; } catch {}
-  const url = location.origin + location.pathname + '?v=23#' + id;
+  const url = location.origin + location.pathname + '?v=24#' + id;
   if (location.protocol !== 'https:') {
     $('qr').hidden = true;
     $('addr').textContent = 'Phones cannot open this copy. Open your https://…github.io address instead.';
@@ -161,7 +161,7 @@ function game() {
       $('swing').textContent = upright ? 'Calibrated ✓' : 'Not calibrated: hold the phone upright, screen facing the laptop';
     }
     if (m.type === 'swing' && m.power > 0 && !(m.id <= lastId && lastId - m.id < 5000)) {
-      sensors = true; swingCount++; oldPhone = !Array.isArray(m.samples);
+      sensors = true; swingCount++; manual = false; keys.clear(); missSide = ''; oldPhone = !Array.isArray(m.samples);
       let samples = (oldPhone ? [] : m.samples).filter(q => Array.isArray(q) && q.length === 7 && q.every(Number.isFinite)).slice(-40);
       if (!samples.length) samples = [[0, +m.x || 0, +m.y || 0, +m.z || 0, ...lastOri]];
       lastId = m.id || 0;
@@ -273,7 +273,7 @@ function game() {
   };
   const shot = () => {
     const c = THREE.MathUtils.clamp;
-    return { tx: c(stroke.aim, -0.62, 0.62), tz: c(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8),
+    return { tx: c(stroke.aim, -0.65, 0.65), tz: stroke.tz ?? c(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8),
       T: c(0.66 - power * 0.22 + stroke.brush * 0.07, 0.42, 0.74), spin: c(2 + stroke.brush * 8 * (0.5 + stroke.grip / 2) - stroke.lift * 6, -6, 9), side: c(stroke.side * 1.5, -1.5, 1.5) };
   };
   const where = x => x < -0.2 ? 'left' : x > 0.2 ? 'right' : 'middle';
@@ -354,7 +354,8 @@ function game() {
   const LEVELS = [{ name: 'Normal', speed: 7, delay: 220, t: 1.08, miss: 1, floor: 0.04, width: 0.65 }, { name: 'Hard', speed: 11, delay: 110, t: 0.9, miss: 0.45, floor: 0.02, width: 1 }, { name: 'Pro', speed: 17, delay: 30, t: 0.8, miss: 0.22, floor: 0.015, width: 1.08 }];
   let aiLevel = 1, best = 0;
   try { const v = localStorage.getItem('tt-level'); if (v !== null && LEVELS[v]) aiLevel = +v; best = +localStorage.getItem('tt-best') || 0; } catch {}
-  let closeMenu = () => {};
+  let closeMenu = () => {}, manual = false, racketX = 0.14, missSide = '';
+  const REACH = 0.18, keys = new Set();
   const levelButton = document.createElement('button');
   levelButton.id = 'ai-level';
   levelButton.style.cssText = 'position:fixed;right:12px;top:12px;width:auto;min-height:0;margin:0;z-index:20;padding:8px 14px;font:600 14px system-ui;border:0;border-radius:8px;cursor:pointer;background:#fff;color:#111';
@@ -409,6 +410,30 @@ function game() {
   pauseButton.onclick = () => { pauseButton.blur(); setMenu(!paused); };
   addEventListener('keydown', e => { if (e.key === 'Escape' || e.key.toLowerCase() === 'p') setMenu(!paused); });
   closeMenu = () => setMenu(false);
+  // point at a spot on the table: the shot lands there
+  const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), table = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.76), spot = new THREE.Vector3();
+  const target = { x: 0, z: -0.95 };
+  const point2 = ev => {
+    ndc.set(ev.clientX / innerWidth * 2 - 1, 1 - ev.clientY / innerHeight * 2);
+    ray.setFromCamera(ndc, camera);
+    if (!ray.ray.intersectPlane(table, spot)) return;
+    target.x = THREE.MathUtils.clamp(spot.x, -0.65, 0.65); target.z = THREE.MathUtils.clamp(spot.z, -1.25, -0.45);
+  };
+  const tap = () => { // mouse, touch or space bar swing (Easy mode)
+    if (paused || over || realistic) return;
+    manual = true; strokeAt = swungAt = performance.now(); power = push = 0.55;
+    stroke = { aim: target.x, tz: target.z, lift: 0, backhand: false, brush: 0.2, x: target.x, side: 0, grip: 1, speed: 2, z: -1, face: target.x };
+    if (hitter === 'ai' && !held && wait <= 0) stats.swings++;
+  };
+  renderer.domElement.addEventListener('pointermove', point2);
+  renderer.domElement.addEventListener('pointerdown', ev => { point2(ev); tap(); });
+  addEventListener('keydown', ev => {
+    if (!['ArrowLeft', 'ArrowRight', 'KeyA', 'KeyD'].includes(ev.code) || realistic) return;
+    ev.preventDefault(); manual = true; keys.add(ev.code);
+  });
+  addEventListener('keyup', ev => keys.delete(ev.code));
+  addEventListener('blur', () => keys.clear());
+  addEventListener('keydown', ev => { if (ev.code === 'Space' && !ev.repeat) { ev.preventDefault(); tap(); } });
   setMenu(false);
   let lane = 0;
   const place = () => { // left, middle or right: usually away from you, sometimes the same side again
@@ -423,6 +448,9 @@ function game() {
     veil.style.borderColor = tint; veil.animate([{ opacity: 1 }, { opacity: 0 }], 700);
     $('score').animate([{ transform: 'scale(1.35)', color: tint }, { transform: 'scale(1)' }], 600);
     if (!mine && hitter === 'ai') say(realistic ? reason || 'No swing received' : performance.now() - swungAt < 2500 ? 'Swung too early' : 'No swing received');
+    if (!mine && manual && hitter === 'ai' && !realistic) say(performance.now() - swungAt < 1500 ? 'Missed: clicked too early' : 'Missed: no click in time');
+    if (!mine && missSide) say(manual ? `Missed: the ball was to the ${missSide} of your racket` : `Missed: use your ${missSide} for that side`);
+    missSide = '';
     noise(1500, mine ? 0.5 : 0.25, 1.4, 0.6);
     over = Math.max(you, ai) >= 11 && Math.abs(you - ai) >= 2;
     $('score').textContent = `You ${you}, AI ${ai}` + (over ? (you > ai ? '. You win!' : '. AI wins') : Math.max(you, ai) >= 10 && you !== ai ? (you > ai ? '. Game point to you' : '. Game point to AI') : '');
@@ -525,7 +553,11 @@ function game() {
       b.p.z = z0; b.v.z *= -0.15; b.v.x *= 0.3; click(250);
     }
     const clamp = THREE.MathUtils.clamp;
-    if (!realistic && hitter === 'ai' && bounces === 1 && b.v.z > 0 && (b.p.z > 1.2 || (b.v.y < 0 && b.p.y < 0.95)) && performance.now() - swungAt < 1200) {
+    const inReach = manual ? Math.abs(b.p.x - home.x) < REACH : realistic || (stroke.backhand ? b.p.x < 0.22 : b.p.x > -0.22);
+    if (!manual && !inReach && hitter === 'ai' && bounces === 1 && b.p.z > 1.2 && performance.now() - swungAt < 1200) missSide = b.p.x < 0 ? 'backhand' : 'forehand';
+    if (manual && !inReach && hitter === 'ai' && bounces === 1 && b.p.z > 1.2 && performance.now() - swungAt < 300) missSide = b.p.x < home.x ? 'left' : 'right';
+    if (!realistic && inReach && hitter === 'ai' && bounces === 1 && b.v.z > 0 && (b.p.z > 1.2 || (b.v.y < 0 && b.p.y < 0.95)) && performance.now() - swungAt < (manual ? 300 : 1200)) {
+      const timing = !manual ? '' : b.p.z > 1.7 ? ' (late)' : performance.now() - swungAt > 170 ? ' (a bit early)' : ' (good timing)';
       hitter = 'you'; swungAt = -1e9; skipped = false;
       if (performance.now() - strokeAt > 300) strokeAt = performance.now();
       b.p.y = Math.max(b.p.y, 0.85);
@@ -533,7 +565,7 @@ function game() {
       stats.hits++; rallyShots++;
       contact = { p: b.p.clone(), t: performance.now(), tx, tz }; impact();
       shoot(tx, tz, T, spin, side); stats.fastest = Math.max(stats.fastest, b.v.length());
-      say(describe(tx)); click(800, 0.5);
+      say(describe(tx) + timing); click(800, 0.5);
     }
     if (hitter === 'you' && !skipped && bounces === 1 && aiReach(b)) {
       // it misses more when your ball is hard, wide or heavy with spin
@@ -627,13 +659,18 @@ function game() {
     const ph = pose(), now = performance.now();
     hist.push({ ...ph, t: now }); while (hist[0].t < now - 300) hist.shift();
     face.set(ph.aim, ph.lift, -1);
-    const live = now - heard < 5000 && sensors; // don't play without a phone
+    const live = manual || (now - heard < 5000 && sensors); // don't play without a phone
     // racket: follows the incoming ball all the time, the swing is a smooth arc on top
     const coming = hitter === 'ai' && wait <= 0 && !held, reach = backhand ? -0.07 : 0.07, clamp = THREE.MathUtils.clamp;
     let tx = reach * 2, ty = 0.92;
     if (coming) { const at = arrive(); tx = clamp(at.x + reach, -0.85, 0.85); ty = clamp(at.y - 0.079, 0.8, 1.2); }
     const kp = 1 - Math.exp(-dt * 10);
-    home.x += (tx - home.x) * kp; home.y += (ty - home.y) * kp;
+    if (manual && !paused) {
+      const dir = (keys.has('ArrowRight') || keys.has('KeyD')) - (keys.has('ArrowLeft') || keys.has('KeyA'));
+      racketX = clamp(racketX + dir * 2.2 * dt * gameSpeed, -0.85, 0.85);
+      backhand = coming && b.p.x < racketX;
+    }
+    home.x = manual ? racketX : home.x + (tx - home.x) * kp; home.y += (ty - home.y) * kp;
     const t = clamp((now - strokeAt) / 380, 0, 1), arc = Math.sin(Math.PI * t), side = backhand ? 1 : -1;
     player.position.set(home.x + arc * (stroke.x || side) * 0.18, home.y + arc * stroke.brush * 0.18, 1.5 - arc * (0.22 + power * 0.18));
     turn.set((backhand ? 1 : -1) * ph.lift * 0.4, (backhand ? 0 : Math.PI) - ph.aim * 0.6 + side * arc * 0.35, (backhand ? 0.65 : -0.65), 'ZYX');
@@ -647,6 +684,7 @@ function game() {
     aimRing.material.color.set(sent ? 0xffd23f : 0x35ffd0);
     if (sent) aimRing.position.set(contact.tx, 0.767, contact.tz);
     else aimRing.position.set(clamp(ph.aim, -0.62, 0.62), 0.767, held ? -0.8 : clamp(-0.95 - ph.lift * 0.4, -1.2, -0.8));
+    if (manual && !sent && !training) aimRing.position.set(target.x, 0.767, target.z);
     const age = (now - flashAt) / 320;
     flash.visible = age < 1; flash.scale.setScalar(1 + age * 3); flash.material.opacity = 1 - age;
     push *= Math.exp(-dt * 7);
@@ -672,7 +710,7 @@ function game() {
     for (let i = trail.length - 1; i >= 0; i--) {
       trail[i].position.copy(i ? trail[i - 1].position : ball.position); trail[i].visible = ball.visible;
     }
-    $('status').textContent = !net.connected ? 'Reconnecting to the relay…' : paused ? 'Paused' : heard < 0 ? 'Scan with your phone to connect'
+    $('status').textContent = !net.connected ? 'Reconnecting to the relay…' : paused ? 'Paused' : manual && now - heard > 5000 ? 'Move: ← → or A D. Aim: mouse. Swing: click or space' : heard < 0 ? 'Move: ← → or A D. Swing: click or space. Or scan with your phone'
       : !live ? (last ? 'Game paused. Tap to play on the phone' : 'Phone linked. Tap to play on the phone')
       : `Phone connected · swings received: ${swingCount}` + (oldPhone ? ' · phone page is old, scan the QR code again' : '');
     const ok = v => Number.isFinite(v.x + v.y + v.z);
