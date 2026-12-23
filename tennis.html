@@ -4,7 +4,7 @@
 #hud{position:fixed;top:12px;left:16px;text-shadow:0 1px 3px #000}#qr{background:#fff;padding:8px;width:160px}
 #phone{padding:20px}button{display:block;width:100%;padding:22px;margin:12px 0;font:inherit;border:0;border-radius:10px;background:#c4161c;color:#fff}[hidden]{display:none}a{color:#9cf}</style>
 <div id="hud" hidden><p id="score" style="font-size:28px">You 0, AI 0</p><p id="status">Starting…</p><div id="qr"></div><p id="addr"></p><p id="swing" style="font-size:26px"></p></div>
-<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 12</p><p id="hit">No swing yet</p>
+<div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p><p>Version 13</p><p id="hit">No swing yet</p>
 <button id="start">Tap to play</button><button id="calibrate">Calibrate</button><button id="recentre">Recentre</button>
 <p>Hold the bottom of the phone like a handle, top pointing up, screen facing the laptop, then tap. Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
 <script>addEventListener('error', e => { const p = document.createElement('p');
@@ -74,7 +74,7 @@ function game() {
   try { id = localStorage.ttId; } catch {}
   id ||= 'tt-' + (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).slice(0, 12);
   try { localStorage.ttId = id; } catch {}
-  const url = location.origin + location.pathname + '?v=12#' + id;
+  const url = location.origin + location.pathname + '?v=13#' + id;
   if (location.protocol !== 'https:') {
     $('qr').hidden = true;
     $('addr').textContent = 'Phones cannot open this copy. Open your https://…github.io address instead.';
@@ -189,6 +189,16 @@ function game() {
     for (let i = 0; i < 360 && c.p.z < 1.45; i++) step(c, 1 / 240);
     return c.p;
   };
+  // difficulty: t = flight time of AI shots (lower is faster), miss = how often it errs
+  const LEVELS = [{ name: 'Normal', t: 1, miss: 1 }, { name: 'Hard', t: 0.88, miss: 0.3 }, { name: 'Pro', t: 0.8, miss: 0.12 }];
+  let aiLevel = 1, best = 0;
+  try { const v = localStorage.getItem('tt-level'); if (v !== null && LEVELS[v]) aiLevel = +v; best = +localStorage.getItem('tt-best') || 0; } catch {}
+  const levelButton = document.createElement('button');
+  levelButton.id = 'ai-level';
+  levelButton.style.cssText = 'position:fixed;right:12px;top:12px;z-index:20;padding:8px 14px;font:600 14px system-ui;border:0;border-radius:8px;cursor:pointer;background:#fff;color:#111';
+  const showLevel = () => { levelButton.textContent = `AI: ${LEVELS[aiLevel].name}`; };
+  levelButton.onclick = () => { aiLevel = (aiLevel + 1) % LEVELS.length; showLevel(); levelButton.blur(); try { localStorage.setItem('tt-level', aiLevel); } catch {} };
+  showLevel(); document.body.append(levelButton);
   let lane = 0;
   const place = () => { // left, middle or right: usually away from you, sometimes the same side again
     const lanes = [-0.52, 0, 0.52], away = lanes.filter(x => x !== lane);
@@ -200,7 +210,7 @@ function game() {
     if (!mine && hitter === 'ai') say(performance.now() - swungAt < 2500 ? 'Swung too early' : 'No swing received');
     noise(1500, mine ? 0.5 : 0.25, 1.4, 0.6);
     over = Math.max(you, ai) >= 11 && Math.abs(you - ai) >= 2;
-    $('score').textContent = `You ${you}, AI ${ai}` + (over ? (you > ai ? '. You win!' : '. AI wins') : '');
+    $('score').textContent = `You ${you}, AI ${ai}` + (over ? (you > ai ? '. You win!' : '. AI wins') : Math.max(you, ai) >= 10 && you !== ai ? (you > ai ? '. Game point to you' : '. Game point to AI') : '');
     wait = over ? 5 : 1.5;
   };
   const say = t => $('swing').textContent = t;
@@ -242,26 +252,29 @@ function game() {
       if (performance.now() - strokeAt > 300) strokeAt = performance.now();
       b.p.y = Math.max(b.p.y, 0.85);
       shoot(clamp(stroke.aim, -0.62, 0.62), clamp(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8),
-        0.66 - power * 0.22, clamp(2 + stroke.brush * 8 - stroke.lift * 6, -6, 11));
+        0.66 - power * 0.22, clamp(2 + stroke.brush * 8 - stroke.lift * 6, -6, 9));
       say((stroke.backhand ? 'Backhand ' : 'Forehand ') + (b.spin > 5 ? 'topspin' : b.spin < 0 ? 'backspin' : 'drive')); click(800, 0.5);
     }
     if (hitter === 'you' && !skipped && bounces === 1 && (b.p.z < -1.3 || (b.v.y < 0 && b.p.y < 0.9 && b.p.z < -0.9))) {
       // it misses more when your ball is hard, wide or heavy with spin
-      const miss = 0.03 + power * power * 0.14 + Math.max(0, Math.abs(b.p.x) - 0.35) * 0.2 + Math.abs(b.spin) * 0.006;
+      const L = LEVELS[aiLevel];
+      const miss = (0.03 + power * power * 0.14 + Math.max(0, Math.abs(b.p.x) - 0.35) * 0.2 + Math.abs(b.spin) * 0.006) * L.miss;
       if (Math.random() < miss) skipped = true;
       else {
         hitter = 'ai'; swing = 1; rally++;
-        const high = b.p.y > 1.08, roll = Math.random();
+        const high = b.p.y > 1.08, roll = Math.random(), weak = aiLevel > 0 && power < 0.35; // soft balls get attacked
         b.p.y = Math.max(b.p.y, 0.9);
-        const tx = place(), pace = Math.max(0.88, 1 - rally * 0.015), curve = rnd(1.6);
+        const tx = place(), pace = L.t * Math.max(0.9, 1 - rally * 0.01), curve = rnd(1.6);
         let shot;
         if (high) { shot = 'smash'; shoot(tx, 0.95, 0.42, 2.5); }
-        else if (roll < 0.18) { shot = 'backspin push'; shoot(tx, 0.85 + rnd(0.1), 0.66, -3, curve * 0.6); }
-        else if (roll < 0.28) { shot = 'short ball'; shoot(tx, 0.62, 0.6, -1.5, curve * 0.5); }
+        else if (weak) { shot = 'attack'; shoot(tx, 1.08, 0.48 * pace, 3.5, curve * 0.6); }
+        else if (roll < 0.18) { shot = 'backspin push'; shoot(tx, 0.85 + rnd(0.1), 0.66 * L.t, -3, curve * 0.6); }
+        else if (roll < 0.28) { shot = 'short ball'; shoot(tx, 0.62, 0.6 * L.t, -1.5, curve * 0.5); }
         else if (roll < 0.45) { shot = 'sidespin'; shoot(tx, 0.95, 0.56 * pace, 2, Math.sign(curve || 1) * 1.8); }
         else if (roll < 0.6) { shot = 'fast drive'; shoot(tx, 1.1, 0.48 * pace, 3, curve * 0.4); }
         else { shot = 'topspin'; shoot(tx, 0.9 + rnd(0.12), 0.56 * pace, 4.5, curve); }
-        say(`${shot}, rally ${rally}`); click(800, 0.5);
+        if (rally > best) { best = rally; try { localStorage.setItem('tt-best', best); } catch {} }
+        say(`${shot}, rally ${rally} (best ${best})`); click(800, 0.5);
       }
     }
     if (b.p.y < 0.3 || Math.abs(b.p.z) > 3.5) point(bounces ? hitter === 'you' : hitter === 'ai');
