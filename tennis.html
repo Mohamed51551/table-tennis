@@ -6,7 +6,7 @@
 <div id="hud" hidden><p id="score" style="font-size:28px">You 0, AI 0</p><p id="status">Starting…</p><div id="qr"></div><p id="addr"></p><p id="swing" style="font-size:26px"></p></div>
 <div id="phone" hidden><p id="conn">Connecting…</p><p id="perm">Sensors off</p>
 <button id="start">Tap to play</button><button id="calibrate">Calibrate</button><button id="recentre">Recentre</button>
-<p>Hold it like a racket with the screen facing the laptop, then tap. Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
+<p>Hold the bottom of the phone like a handle, top pointing up, screen facing the laptop, then tap. Screen forward is forehand, back forward is backhand. Turn on rotation lock.</p></div>
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script>addEventListener('error', e => { const p = document.createElement('p');
@@ -23,7 +23,7 @@ function box(parent, w, h, d, color, x, y, z) {
   parent.add(m); return m;
 }
 
-function makeRacket() {
+function makeRacket(swap) {
   const g = new THREE.Group();
   const disc = (r, t, color, z) => {
     const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, t, 48), mat(color, 0.75));
@@ -31,8 +31,8 @@ function makeRacket() {
     m.position.set(0, 0.079, z); m.castShadow = true; g.add(m);
   };
   disc(0.075, 0.006, 0xc89a62, 0);
-  disc(0.074, 0.002, 0xc4161c, 0.004);  // red rubber
-  disc(0.074, 0.002, 0x111111, -0.004); // black rubber
+  disc(0.074, 0.002, 0xc4161c, swap ? -0.004 : 0.004);  // red rubber
+  disc(0.074, 0.002, 0x111111, swap ? 0.004 : -0.004); // black rubber
   box(g, 0.028, 0.1, 0.022, 0x8a5a30, 0, -0.045, 0); // handle
   return g; // origin is near the throat
 }
@@ -62,7 +62,7 @@ function makeWorld() {
   const ball = new THREE.Mesh(new THREE.SphereGeometry(0.02, 24, 16), mat(0xffffff, 0.9));
   ball.castShadow = true;
   ball.add(new THREE.Mesh(new THREE.TorusGeometry(0.0201, 0.0025, 8, 32), mat(0xff7a00))); scene.add(ball);
-  const player = makeRacket(), opponent = makeRacket();
+  const player = makeRacket(true), opponent = makeRacket();
   opponent.position.set(0, 1.0, -1.6);
   scene.add(player, opponent);
   return { scene, ball, player, opponent };
@@ -96,13 +96,15 @@ function game() {
     if (fwd.lengthSq() < 0.01) fwd.set(0, 0, -1);
     fwd.normalize();
   };
-  const pose = () => { // which face points at the laptop, plus aim, lift and roll
-    nrm.set(0, 0, 1).applyQuaternion(raw); top.set(0, 1, 0).applyQuaternion(raw);
-    const front = nrm.dot(fwd), sideways = -nrm.x * fwd.z + nrm.z * fwd.x;
-    if (Math.abs(front) > 0.25) backhand = front < 0;
-    const dir = backhand ? -1 : 1;
-    return { aim: THREE.MathUtils.clamp(sideways * dir, -0.7, 0.7), lift: THREE.MathUtils.clamp(nrm.y * dir, -0.6, 0.6),
-      roll: THREE.MathUtils.clamp(Math.atan2((-top.x * fwd.z + top.z * fwd.x) * dir, top.y), -0.8, 0.8) };
+  const hinv = new THREE.Quaternion(), mine = new THREE.Quaternion(), hist = [];
+  let stroke = { aim: 0, lift: 0, backhand: false, brush: 0 };
+  const pose = () => {
+    hinv.setFromAxisAngle(up, -Math.atan2(-fwd.x, -fwd.z));
+    mine.copy(hinv).multiply(raw);
+    nrm.set(0, 0, 1).applyQuaternion(mine);
+    if (Math.abs(nrm.z) > 0.25) backhand = nrm.z > 0; // forehand: red face toward the opponent
+    const d = backhand ? -1 : 1;
+    return { aim: THREE.MathUtils.clamp(nrm.x * d, -0.7, 0.7), lift: THREE.MathUtils.clamp(nrm.y * d, -0.6, 0.6), backhand };
   };
   let swungAt = -1e9, power = 0, skipped = false;
   const onData = m => {
@@ -112,7 +114,10 @@ function game() {
       last = performance.now();
     }
     if (m.type === 'calibrate' || m.type === 'recentre') { level(); push = 0; }
-    if (m.type === 'swing') { swungAt = performance.now(); power = Math.min(m.power / 25, 1); push = Math.max(0.4, Math.min(m.power / 30, 1));  }
+    if (m.type === 'swing') {
+      const before = hist.find(h => performance.now() - h.t < 160) || pose(); // face as the swing began
+      top.set(m.x, m.y, m.z).applyQuaternion(raw).applyQuaternion(hinv).normalize();
+      stroke = { ...before, brush: top.y }; swungAt = performance.now(); power = Math.min(m.power / 25, 1); push = Math.max(0.4, Math.min(m.power / 30, 1));  }
   };
   const net = mqtt.connect(BROKER);
   net.on('connect', () => net.subscribe(`ttg/${id}/up`));
@@ -228,9 +233,9 @@ function game() {
     if (hitter === 'ai' && bounces === 1 && b.v.z > 0 && b.p.z > 1.2 && b.p.z < 2.4 && performance.now() - swungAt < 450) {
       hitter = 'you'; swungAt = -1e9; skipped = false;
       b.p.y = Math.max(b.p.y, 0.85);
-      shoot(clamp(face.x, -0.62, 0.62), clamp(-0.95 - face.y * 0.4 - power * 0.1, -1.2, -0.8),
-        0.66 - power * 0.22, 2 + power * 7 - Math.max(face.y, 0) * 6);
-      say(backhand ? 'good backhand!' : 'good forehand!'); click(800, 0.5); predict();
+      shoot(clamp(stroke.aim, -0.62, 0.62), clamp(-0.95 - stroke.lift * 0.4 - power * 0.1, -1.2, -0.8),
+        0.66 - power * 0.22, clamp(2 + stroke.brush * 8 - stroke.lift * 6, -6, 11));
+      say((stroke.backhand ? 'Backhand ' : 'Forehand ') + (b.spin > 5 ? 'topspin' : b.spin < 0 ? 'backspin' : 'drive')); click(800, 0.5); predict();
     }
     if (hitter === 'you' && !skipped && bounces === 1 && (b.p.z < -1.3 || (b.v.y < 0 && b.p.y < 0.9 && b.p.z < -0.9))) {
       if (Math.random() < (power > 0.7 ? 0.18 : 0.05)) skipped = true;
@@ -303,15 +308,16 @@ function game() {
   const clock = new THREE.Clock();
   renderer.setAnimationLoop(() => {
     const dt = Math.min(clock.getDelta(), 0.05), k = 1 - Math.exp(-dt * 30);
-    const ph = pose();
+    const ph = pose(), now = performance.now();
+    hist.push({ ...ph, t: now }); while (hist[0].t < now - 300) hist.shift();
     face.set(ph.aim, ph.lift, -1);
-    player.quaternion.slerp(tilt.setFromEuler(e.set(ph.lift * 0.6, (backhand ? Math.PI : 0) - ph.aim,
-      (backhand ? 0.7 : -0.7) - ph.roll * 0.5, 'YXZ')), k);
-    const coming = held || (hitter === 'ai' && b.v.z > 0 && wait <= 0);
-    const kp = 1 - Math.exp(-dt * 12), reach = backhand ? -0.06 : 0.06;
-    player.position.x += ((coming ? THREE.MathUtils.clamp(b.p.x + reach, -0.8, 0.8) : reach * 3) - player.position.x) * kp;
+    player.quaternion.slerp(mine, 1 - Math.exp(-dt * 25));
+    const coming = push > 0.03 && hitter === 'ai' && wait <= 0 && !held;
+    const kp = 1 - Math.exp(-dt * 20), reach = backhand ? -0.06 : 0.06;
+    player.position.x += ((coming ? THREE.MathUtils.clamp(b.p.x + reach, -0.8, 0.8) : reach * 4) - player.position.x) * kp;
     player.position.y += ((coming ? THREE.MathUtils.clamp(b.p.y - 0.079, 0.8, 1.2) : 0.92) - player.position.y) * kp;
-    player.position.z = 1.5 - push * 0.3;
+    player.position.z = 1.5 - push * 0.35;
+    player.position.y += stroke.brush * push * 0.03;
     push *= Math.exp(-dt * 7);
     for (let i = 0; i < 8; i++) physics(dt * 0.8 / 8);
     ball.position.copy(b.p); ball.visible = wait <= 0;
@@ -357,11 +363,17 @@ function controller(id) {
     $('perm').textContent = 'Sensors on';
     send({ type: 'orient', a: e.alpha, b: e.beta, g: e.gamma });
   };
+  let peak = null;
   const onMotion = e => {
-    const a = e.acceleration, now = Date.now();
+    const a = e.acceleration, r = e.rotationRate, now = Date.now();
     if (!a || a.x === null) return;
     const power = Math.hypot(a.x, a.y, a.z);
-    if (power > 8 && now - lastSwing > 350) { lastSwing = now; send({ type: 'swing', power }); navigator.vibrate?.(20); }
+    const wrist = r ? Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0) : 0;
+    if (peak) { if (power > peak.power) Object.assign(peak, { power, x: a.x, y: a.y, z: a.z }); return; }
+    if ((power > 7 || (wrist > 300 && power > 3)) && now - lastSwing > 300) {
+      lastSwing = now; peak = { type: 'swing', power, x: a.x, y: a.y, z: a.z };
+      setTimeout(() => { send(peak); peak = null; navigator.vibrate?.(20); }, 50);
+    }
   };
   $('start').onclick = async () => {
     try {
